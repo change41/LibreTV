@@ -11,7 +11,7 @@ const CUSTOMER_SITES = {
     baiwan: {
         name: "百万资源",
         api: "https://api.bwzyz.com/api.php/provide/vod",
-        isAdult: true
+        adult: true
     },
     caoliu: {
         name: "草榴资源",
