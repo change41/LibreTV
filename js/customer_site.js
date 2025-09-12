@@ -1,21 +1,15 @@
 const CUSTOMER_SITES = {
-    qiqi: {
-        api: 'https://www.qiqidys.com/api.php/provide/vod',
-        name: '七七资源',
-    },
-    gay: {
-        name: "gay资源",
-        api: "https://gayapi.com/api.php/provide/vod",
-        adult: true
+    // qiqi: {
+    //     api: 'https://www.qiqidys.com/api.php/provide/vod',
+    //     name: '七七资源',
+    // },
+    maotai: {
+        name: "茅台资源",
+        api: "https://caiji.maotaizy.cc/api.php/provide/vod"
     },
     baiwan: {
         name: "百万资源",
         api: "https://api.bwzyz.com/api.php/provide/vod",
-        adult: true
-    },
-    caoliu: {
-        name: "草榴资源",
-        api: "https://www.caoliuzyw.com/api.php/prodao/vod",
         adult: true
     },
     ziyuan115: {
@@ -25,7 +19,7 @@ const CUSTOMER_SITES = {
     },
     shenlin: {
         name: "森林资源",
-        api: "https://slapibf.com/api.php/provide/vod",
+        api: "http://slapibf.com/api.php/provide/vod",
         adult: true
     }
 };
