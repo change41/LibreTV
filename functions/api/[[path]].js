@@ -6,6 +6,9 @@
 import { handleApiRoute } from '../../lib/router.mjs';
 import { runSourceHealthCheckSweep } from '../../lib/admin-service.mjs';
 
+let lastSweepTriggerAt = 0;
+const SWEEP_TRIGGER_COOLDOWN_MS = 5 * 60 * 1000;
+
 export async function onRequest(context) {
   const { request, env } = context;
 
@@ -28,14 +31,7 @@ export async function onRequest(context) {
     '';
   const userAgent = request.headers.get('User-Agent') || '';
 
-  // Trigger throttled background source health-check sweep in Cloudflare runtime without blocking response
-  if (typeof context.waitUntil === 'function') {
-    context.waitUntil(
-      runSourceHealthCheckSweep(env.DB, env.LIBRETV_PROXY_KV || null, { force: false }).catch(() => {})
-    );
-  }
-
-  return handleApiRoute(request, {
+  const response = await handleApiRoute(request, {
     db: env.DB,
     kv: env.LIBRETV_PROXY_KV || null,
     env,
@@ -49,4 +45,20 @@ export async function onRequest(context) {
         : 'Cloudflare D1 SQLite 主存储（可在 Cloudflare 控制台绑定 LIBRETV_PROXY_KV 开启缓存）',
     },
   });
+
+  // Trigger throttled background source health-check sweep after response without contending with /api/auth/*
+  const pathname = new URL(request.url).pathname;
+  const now = Date.now();
+  if (
+    typeof context.waitUntil === 'function' &&
+    !pathname.startsWith('/api/auth/') &&
+    now - lastSweepTriggerAt >= SWEEP_TRIGGER_COOLDOWN_MS
+  ) {
+    lastSweepTriggerAt = now;
+    context.waitUntil(
+      runSourceHealthCheckSweep(env.DB, env.LIBRETV_PROXY_KV || null, { force: false }).catch(() => {})
+    );
+  }
+
+  return response;
 }

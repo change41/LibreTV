@@ -403,8 +403,8 @@ function showShortcutHint(text, direction) {
     }, 2000);
 }
 
-// 初始化播放器（默认直连优先，若遇 CORS / 混合内容等网络致命错误则自动回退至服务端代理播放）
-function initPlayer(videoUrl, useProxyFallback = false) {
+// 初始化播放器（仅直连播放视频流）
+function initPlayer(videoUrl) {
     if (!videoUrl) {
         return
     }
@@ -416,23 +416,18 @@ function initPlayer(videoUrl, useProxyFallback = false) {
     }
 
     const isDirectMp4 = /\.(mp4|webm|ogg|mov)(\?|$)/i.test(videoUrl);
-    const playbackUrl =
-        useProxyFallback && !videoUrl.startsWith(PROXY_URL) && /^https?:\/\//i.test(videoUrl)
-            ? PROXY_URL + encodeURIComponent(videoUrl)
-            : videoUrl;
+    const playbackUrl = videoUrl;
 
     const loadingEl = document.getElementById('player-loading');
     if (loadingEl) {
         loadingEl.style.display = 'flex';
-        if (useProxyFallback) {
-            loadingEl.innerHTML = `
-                <div class="loading-spinner"></div>
-                <div>直连受限，正在通过代理加载视频...</div>
-            `;
-        }
+        loadingEl.innerHTML = `
+            <div class="loading-spinner"></div>
+            <div>正在加载视频...</div>
+        `;
     }
 
-    // 配置HLS.js选项（直连阶段缩短 manifest 重试时间，遇跨域/网络错误可迅速回退代理）
+    // 配置HLS.js选项
     const hlsConfig = {
         debug: false,
         loader: adFilteringEnabled ? CustomHlsJsLoader : Hls.DefaultConfig.loader,
@@ -443,13 +438,13 @@ function initPlayer(videoUrl, useProxyFallback = false) {
         maxMaxBufferLength: 60,
         maxBufferSize: 30 * 1000 * 1000,
         maxBufferHole: 0.5,
-        fragLoadingMaxRetry: useProxyFallback ? 6 : 2,
+        fragLoadingMaxRetry: 6,
         fragLoadingMaxRetryTimeout: 64000,
-        fragLoadingRetryDelay: useProxyFallback ? 1000 : 500,
-        manifestLoadingMaxRetry: useProxyFallback ? 3 : 1,
-        manifestLoadingRetryDelay: useProxyFallback ? 1000 : 500,
-        levelLoadingMaxRetry: useProxyFallback ? 4 : 1,
-        levelLoadingRetryDelay: useProxyFallback ? 1000 : 500,
+        fragLoadingRetryDelay: 1000,
+        manifestLoadingMaxRetry: 3,
+        manifestLoadingRetryDelay: 1000,
+        levelLoadingMaxRetry: 4,
+        levelLoadingRetryDelay: 1000,
         startLevel: -1,
         abrEwmaDefaultEstimate: 500000,
         abrBandWidthFactor: 0.95,
@@ -561,6 +556,18 @@ function initPlayer(videoUrl, useProxyFallback = false) {
                     // 增加错误计数
                     errorCount++;
 
+                    // 在控制台打印完整的视频流请求/播放错误信息
+                    console.error('[LibreTV Player] 视频流请求/播放错误:', {
+                        url: data?.url || data?.context?.url || playbackUrl,
+                        type: data?.type,
+                        details: data?.details,
+                        fatal: Boolean(data?.fatal),
+                        statusCode: data?.response?.code,
+                        statusText: data?.response?.text,
+                        reason: data?.reason || data?.error?.message || '',
+                        data,
+                    });
+
                     // 处理bufferAppendError
                     if (data.details === 'bufferAppendError') {
                         bufferAppendErrorCount++;
@@ -575,23 +582,14 @@ function initPlayer(videoUrl, useProxyFallback = false) {
                         }
                     }
 
-                    // 如果是致命错误，且视频未播放
+                    // 如果是致命错误，且视频未播放（仅直连，不自动切换代理）
                     if (data.fatal && !playbackStarted) {
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
                                 fatalNetworkErrors++;
-                                // 直连遇到跨域/网络致命错误时，立即自动回退通过 /proxy/ 代理播放
-                                if (!useProxyFallback && fatalNetworkErrors >= 1 && /^https?:\/\//i.test(videoUrl)) {
-                                    console.warn('直连加载视频流失败，正在自动切换至代理模式重试...');
-                                    try {
-                                        hls.destroy();
-                                    } catch (e) {}
-                                    initPlayer(videoUrl, true);
-                                    return;
-                                }
                                 if (fatalNetworkErrors >= 2 && !errorDisplayed) {
                                     errorDisplayed = true;
-                                    showError('视频加载失败，可能是源已失效或不支持跨域播放');
+                                    showError('视频直连加载失败，请查看控制台日志或切换其他视频源');
                                     return;
                                 }
                                 hls.startLoad();
@@ -738,13 +736,19 @@ function initPlayer(videoUrl, useProxyFallback = false) {
             return;
         }
 
+        console.error('[LibreTV Player] 视频元素错误:', {
+            url: playbackUrl,
+            error,
+            mediaError: art?.video?.error || null,
+        });
+
         // 隐藏所有加载指示器
         const loadingElements = document.querySelectorAll('#player-loading, .player-loading-container');
         loadingElements.forEach(el => {
             if (el) el.style.display = 'none';
         });
 
-        showError('视频播放失败: ' + (error.message || '未知错误'));
+        showError('视频播放失败: ' + (error?.message || '请查看控制台日志'));
     });
 
     // 添加移动端长按三倍速播放功能
