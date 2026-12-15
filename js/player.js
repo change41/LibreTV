@@ -91,27 +91,32 @@ let shortcutHintTimeout = null; // 用于控制快捷键提示显示时间
 let adFilteringEnabled = true; // 默认开启广告过滤
 let progressSaveInterval = null; // 定期保存进度的计时器
 let currentVideoUrl = ''; // 记录当前实际的视频URL
+let pageInitialized = false; // 防止重复初始化播放页
 const isWebkit = (typeof window.webkitConvertPointFromNodeToPage === 'function')
 Artplayer.FULLSCREEN_WEB_IN_BODY = true;
 
-// 页面加载
-document.addEventListener('DOMContentLoaded', function () {
-    // 先检查用户是否已通过密码验证
+function tryInitializePlayerPage() {
+    if (pageInitialized) return;
+    if (document.readyState === 'loading') return;
     if (!isPasswordVerified()) {
-        // 隐藏加载提示
-        document.getElementById('player-loading').style.display = 'none';
+        const loadingEl = document.getElementById('player-loading');
+        if (loadingEl) loadingEl.style.display = 'none';
         return;
     }
-
+    pageInitialized = true;
+    const loadingEl = document.getElementById('player-loading');
+    if (loadingEl) loadingEl.style.display = 'flex';
     initializePageContent();
-});
+}
 
-// 监听密码验证成功事件
-document.addEventListener('passwordVerified', () => {
-    document.getElementById('player-loading').style.display = 'block';
+// 页面加载：如果会话已就绪则立即初始化，否则等待 auth-client 异步鉴权完成
+document.addEventListener('DOMContentLoaded', tryInitializePlayerPage);
 
-    initializePageContent();
-});
+// 监听 auth-client 会话恢复完成事件（已登录用户打开播放页时触发）
+document.addEventListener('libretvConfigReady', tryInitializePlayerPage);
+
+// 监听登录弹窗验证成功事件
+document.addEventListener('passwordVerified', tryInitializePlayerPage);
 
 // 初始化页面内容
 function initializePageContent() {
@@ -171,8 +176,10 @@ function initializePageContent() {
     autoplayEnabled = localStorage.getItem('autoplayEnabled') !== 'false'; // 默认为true
     document.getElementById('autoplayToggle').checked = autoplayEnabled;
 
-    // 获取广告过滤设置
-    adFilteringEnabled = localStorage.getItem(PLAYER_CONFIG.adFilteringStorage) !== 'false'; // 默认为true
+    // 获取广告过滤设置（优先遵循后端生效策略）
+    adFilteringEnabled = window.LibreAuth
+        ? window.LibreAuth.getSetting('adFilterEnabled', true)
+        : localStorage.getItem(PLAYER_CONFIG.adFilteringStorage) !== 'false';
 
     // 监听自动连播开关变化
     document.getElementById('autoplayToggle').addEventListener('change', function (e) {
@@ -396,8 +403,8 @@ function showShortcutHint(text, direction) {
     }, 2000);
 }
 
-// 初始化播放器
-function initPlayer(videoUrl) {
+// 初始化播放器（默认直连优先，若遇 CORS / 混合内容等网络致命错误则自动回退至服务端代理播放）
+function initPlayer(videoUrl, useProxyFallback = false) {
     if (!videoUrl) {
         return
     }
@@ -408,7 +415,24 @@ function initPlayer(videoUrl) {
         art = null;
     }
 
-    // 配置HLS.js选项
+    const isDirectMp4 = /\.(mp4|webm|ogg|mov)(\?|$)/i.test(videoUrl);
+    const playbackUrl =
+        useProxyFallback && !videoUrl.startsWith(PROXY_URL) && /^https?:\/\//i.test(videoUrl)
+            ? PROXY_URL + encodeURIComponent(videoUrl)
+            : videoUrl;
+
+    const loadingEl = document.getElementById('player-loading');
+    if (loadingEl) {
+        loadingEl.style.display = 'flex';
+        if (useProxyFallback) {
+            loadingEl.innerHTML = `
+                <div class="loading-spinner"></div>
+                <div>直连受限，正在通过代理加载视频...</div>
+            `;
+        }
+    }
+
+    // 配置HLS.js选项（直连阶段缩短 manifest 重试时间，遇跨域/网络错误可迅速回退代理）
     const hlsConfig = {
         debug: false,
         loader: adFilteringEnabled ? CustomHlsJsLoader : Hls.DefaultConfig.loader,
@@ -419,13 +443,13 @@ function initPlayer(videoUrl) {
         maxMaxBufferLength: 60,
         maxBufferSize: 30 * 1000 * 1000,
         maxBufferHole: 0.5,
-        fragLoadingMaxRetry: 6,
+        fragLoadingMaxRetry: useProxyFallback ? 6 : 2,
         fragLoadingMaxRetryTimeout: 64000,
-        fragLoadingRetryDelay: 1000,
-        manifestLoadingMaxRetry: 3,
-        manifestLoadingRetryDelay: 1000,
-        levelLoadingMaxRetry: 4,
-        levelLoadingRetryDelay: 1000,
+        fragLoadingRetryDelay: useProxyFallback ? 1000 : 500,
+        manifestLoadingMaxRetry: useProxyFallback ? 3 : 1,
+        manifestLoadingRetryDelay: useProxyFallback ? 1000 : 500,
+        levelLoadingMaxRetry: useProxyFallback ? 4 : 1,
+        levelLoadingRetryDelay: useProxyFallback ? 1000 : 500,
         startLevel: -1,
         abrEwmaDefaultEstimate: 500000,
         abrBandWidthFactor: 0.95,
@@ -440,9 +464,9 @@ function initPlayer(videoUrl) {
     // Create new ArtPlayer instance
     art = new Artplayer({
         container: '#player',
-        url: videoUrl,
-        type: 'm3u8',
-        title: videoTitle,
+        url: playbackUrl,
+        type: isDirectMp4 ? '' : 'm3u8',
+        title: currentVideoTitle || '',
         volume: 0.8,
         isLive: false,
         muted: false,
@@ -489,6 +513,8 @@ function initPlayer(videoUrl) {
                 let errorDisplayed = false;
                 // 跟踪是否有错误发生
                 let errorCount = 0;
+                // 跟踪网络致命错误次数，用于在直连失败时自动回退代理播放
+                let fatalNetworkErrors = 0;
                 // 跟踪视频是否开始播放
                 let playbackStarted = false;
                 // 跟踪视频是否出现bufferAppendError
@@ -517,11 +543,11 @@ function initPlayer(videoUrl) {
                 let sourceElement = video.querySelector('source');
                 if (sourceElement) {
                     // 更新现有source元素的URL
-                    sourceElement.src = videoUrl;
+                    sourceElement.src = playbackUrl;
                 } else {
                     // 创建新的source元素
                     sourceElement = document.createElement('source');
-                    sourceElement.src = videoUrl;
+                    sourceElement.src = playbackUrl;
                     video.appendChild(sourceElement);
                 }
                 video.disableRemotePlayback = false;
@@ -551,9 +577,23 @@ function initPlayer(videoUrl) {
 
                     // 如果是致命错误，且视频未播放
                     if (data.fatal && !playbackStarted) {
-                        // 尝试恢复错误
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
+                                fatalNetworkErrors++;
+                                // 直连遇到跨域/网络致命错误时，立即自动回退通过 /proxy/ 代理播放
+                                if (!useProxyFallback && fatalNetworkErrors >= 1 && /^https?:\/\//i.test(videoUrl)) {
+                                    console.warn('直连加载视频流失败，正在自动切换至代理模式重试...');
+                                    try {
+                                        hls.destroy();
+                                    } catch (e) {}
+                                    initPlayer(videoUrl, true);
+                                    return;
+                                }
+                                if (fatalNetworkErrors >= 2 && !errorDisplayed) {
+                                    errorDisplayed = true;
+                                    showError('视频加载失败，可能是源已失效或不支持跨域播放');
+                                    return;
+                                }
                                 hls.startLoad();
                                 break;
                             case Hls.ErrorTypes.MEDIA_ERROR:
@@ -767,13 +807,13 @@ class CustomHlsJsLoader extends Hls.DefaultConfig.loader {
             // 拦截manifest和level请求
             if (context.type === 'manifest' || context.type === 'level') {
                 const onSuccess = callbacks.onSuccess;
-                callbacks.onSuccess = function (response, stats, context) {
+                callbacks.onSuccess = function (response, stats, context, networkDetails) {
                     // 如果是m3u8文件，处理内容以移除广告分段
                     if (response.data && typeof response.data === 'string') {
                         // 过滤掉广告段 - 实现更精确的广告过滤逻辑
                         response.data = filterAdsFromM3U8(response.data, true);
                     }
-                    return onSuccess(response, stats, context);
+                    return onSuccess(response, stats, context, networkDetails);
                 };
             }
             // 执行原始load方法

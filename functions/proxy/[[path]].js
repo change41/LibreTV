@@ -9,11 +9,11 @@ import { isSafeExternalUrl } from '../../lib/policy-engine.mjs';
 // 环境变量: CACHE_TTL, MAX_RECURSION, USER_AGENTS_JSON, DEBUG
 
 const MEDIA_FILE_EXTENSIONS = [
-    '.mp4', '.webm', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.f4v', '.m4v', '.3gp', '.3g2', '.ts', '.mts', '.m2ts',
+    '.mp4', '.webm', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.f4v', '.m4v', '.3gp', '.3g2', '.ts', '.mts', '.m2ts', '.m4s', '.key',
     '.mp3', '.wav', '.ogg', '.aac', '.m4a', '.flac', '.wma', '.alac', '.aiff', '.opus',
     '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.svg', '.avif', '.heic'
 ];
-const MEDIA_CONTENT_TYPES = ['video/', 'audio/', 'image/'];
+const MEDIA_CONTENT_TYPES = ['video/', 'audio/', 'image/', 'application/octet-stream'];
 
 /**
  * 主要的 Pages Function 处理函数
@@ -208,21 +208,26 @@ export async function onRequest(context) {
         return `/proxy/${encodeURIComponent(targetUrl)}`;
     }
 
-    // 获取远程内容及其类型
-    async function fetchContentWithType(targetUrl) {
+    function buildUpstreamHeaders(targetUrl) {
         const headers = new Headers({
             'User-Agent': getRandomUserAgent(),
             'Accept': '*/*',
-            // 尝试传递一些原始请求的头信息
             'Accept-Language': request.headers.get('Accept-Language') || 'zh-CN,zh;q=0.9,en;q=0.8',
-            // 尝试设置 Referer 为目标网站的域名，或者传递原始 Referer
-            'Referer': request.headers.get('Referer') || new URL(targetUrl).origin
+            'Referer': `${new URL(targetUrl).origin}/`,
         });
+        const rangeHeader = request.headers.get('Range');
+        if (rangeHeader) {
+            headers.set('Range', rangeHeader);
+        }
+        return headers;
+    }
+
+    // 获取远程文本内容及其类型（用于 M3U8 / API JSON）
+    async function fetchContentWithType(targetUrl) {
+        const headers = buildUpstreamHeaders(targetUrl);
 
         try {
-            // 直接请求目标 URL
             logDebug(`开始直接请求: ${targetUrl}`);
-            // Cloudflare Functions 的 fetch 默认支持重定向
             const response = await fetch(targetUrl, { headers, redirect: 'follow' });
 
             if (!response.ok) {
@@ -231,17 +236,32 @@ export async function onRequest(context) {
                  throw new Error(`HTTP error ${response.status}: ${response.statusText}. URL: ${targetUrl}. Body: ${errorBody.substring(0, 150)}`);
             }
 
-            // 读取响应内容为文本
             const content = await response.text();
             const contentType = response.headers.get('Content-Type') || '';
             logDebug(`请求成功: ${targetUrl}, Content-Type: ${contentType}, 内容长度: ${content.length}`);
-            return { content, contentType, responseHeaders: response.headers }; // 同时返回原始响应头
+            return { content, contentType, responseHeaders: response.headers };
 
         } catch (error) {
              logDebug(`请求彻底失败: ${targetUrl}: ${error.message}`);
-            // 抛出更详细的错误
             throw new Error(`请求目标URL失败 ${targetUrl}: ${error.message}`);
         }
+    }
+
+    // 二进制媒体/分片直接流式透传（避免 response.text() 破坏 .ts/.mp4/.key/图片字节流）
+    async function streamBinaryResponse(targetUrl) {
+        const headers = buildUpstreamHeaders(targetUrl);
+        const upstream = await fetch(targetUrl, { headers, redirect: 'follow' });
+        if (!upstream.ok && upstream.status !== 206) {
+            return createResponse(`上游媒体源返回错误: HTTP ${upstream.status}`, upstream.status);
+        }
+        const finalHeaders = new Headers();
+        const passthrough = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified'];
+        for (const h of passthrough) {
+            const v = upstream.headers.get(h);
+            if (v) finalHeaders.set(h, v);
+        }
+        finalHeaders.set('Cache-Control', `public, max-age=${CACHE_TTL}`);
+        return createResponse(upstream.body, upstream.status, finalHeaders);
     }
 
     // 判断是否是 M3U8 内容
@@ -460,6 +480,11 @@ export async function onRequest(context) {
         }
 
         logDebug(`收到代理请求: ${targetUrl}`);
+
+        // 二进制媒体分片/视频/图片/密钥直接流式透传，不走文本解码和 KV 缓存
+        if (isMediaFile(targetUrl, '')) {
+            return await streamBinaryResponse(targetUrl);
+        }
 
         // --- 缓存检查 (KV) ---
         const cacheKey = `proxy_raw:${targetUrl}`; // 使用原始内容的缓存键

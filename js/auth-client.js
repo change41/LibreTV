@@ -492,6 +492,7 @@
             body: { username, displayName: username, password },
           });
           await refreshSession();
+          document.dispatchEvent(new CustomEvent('passwordVerified'));
         } catch (err) {
           if (errEl) {
             errEl.textContent = err.message || '初始化失败';
