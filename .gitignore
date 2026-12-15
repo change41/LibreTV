@@ -25,4 +25,6 @@ coverage
 .env
 data/
 wrangler.toml
+bun.lock
+bun.lockb
 
