@@ -145,24 +145,43 @@ async function handleApiRequest(url) {
                 // 获取第一个匹配的视频详情
                 const videoDetail = data.list[0];
                 
-                // 提取播放地址
+                // 提取播放地址：优先选择包含 .m3u8（或直链视频）的播放线路，避免误选 /share/ 网页播放线路
                 let episodes = [];
                 
                 if (videoDetail.vod_play_url) {
-                    // 分割不同播放源
                     const playSources = videoDetail.vod_play_url.split('$$$');
-                    
-                    // 提取第一个播放源的集数（通常为主要源）
-                    if (playSources.length > 0) {
-                        const mainSource = playSources[0];
-                        const episodeList = mainSource.split('#');
-                        
-                        // 从每个集数中提取URL
-                        episodes = episodeList.map(ep => {
-                            const parts = ep.split('$');
-                            // 返回URL部分(通常是第二部分，如果有的话)
-                            return parts.length > 1 ? parts[1] : '';
-                        }).filter(url => url && (url.startsWith('http://') || url.startsWith('https://')));
+                    const playFroms = (videoDetail.vod_play_from || '').split('$$$');
+
+                    const extractUrlsFromGroup = (groupStr) =>
+                        String(groupStr || '')
+                            .split('#')
+                            .map(ep => {
+                                const trimmed = ep.trim();
+                                if (!trimmed) return '';
+                                const dollarIdx = trimmed.indexOf('$');
+                                const rawUrl = dollarIdx >= 0 ? trimmed.slice(dollarIdx + 1).trim() : trimmed;
+                                return rawUrl;
+                            })
+                            .filter(u => u && (u.startsWith('http://') || u.startsWith('https://')));
+
+                    const candidates = playSources
+                        .map((groupStr, idx) => {
+                            const urls = extractUrlsFromGroup(groupStr);
+                            const fromName = (playFroms[idx] || '').trim().toLowerCase();
+                            const hasM3u8Url = urls.some(u => /\.m3u8(\?|$|#)/i.test(u));
+                            const hasDirectVideoUrl = urls.some(u => /\.(mp4|webm|ogg|mov)(\?|$|#)/i.test(u));
+                            const isM3u8From = fromName.includes('m3u8');
+                            let score = 0;
+                            if (hasM3u8Url) score += 100;
+                            if (isM3u8From) score += 50;
+                            if (hasDirectVideoUrl) score += 30;
+                            return { idx, urls, score };
+                        })
+                        .filter(item => item.urls.length > 0);
+
+                    if (candidates.length > 0) {
+                        candidates.sort((a, b) => b.score - a.score || a.idx - b.idx);
+                        episodes = candidates[0].urls;
                     }
                 }
                 

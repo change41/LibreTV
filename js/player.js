@@ -586,6 +586,11 @@ function initPlayer(videoUrl) {
                     if (data.fatal && !playbackStarted) {
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
+                                if (data.details === 'manifestParsingError' && !errorDisplayed) {
+                                    errorDisplayed = true;
+                                    showError('当前链接不是有效的 M3U8 视频流（可能为网页播放页），请返回重选剧集或切换其他视频源');
+                                    return;
+                                }
                                 fatalNetworkErrors++;
                                 if (fatalNetworkErrors >= 2 && !errorDisplayed) {
                                     errorDisplayed = true;
