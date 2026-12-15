@@ -1,0 +1,753 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LibreTV 管理后台</title>
+  <meta name="description" content="LibreTV 集中管理后台：用户与权限组管理、数据源控制、功能开关授权与日志审计。">
+  <link rel="icon" href="image/logo.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/tailwind.css?v=20261215">
+  <link rel="stylesheet" href="css/admin.css?v=20261215">
+</head>
+<body>
+  <!-- Auth Gate (First-Run Setup or Admin Login) -->
+  <div id="authGate" class="min-h-screen flex items-center justify-center p-6">
+    <div class="surface-panel w-full max-w-md p-7">
+      <div class="mb-6">
+        <a href="/" class="inline-flex items-center gap-2 text-slate-300 hover:text-white text-sm mb-4">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
+          </svg>
+          返回 LibreTV 前台
+        </a>
+        <h1 id="authGateTitle" class="text-2xl font-bold text-slate-100">LibreTV 管理后台</h1>
+        <p id="authGateSubtitle" class="text-sm text-slate-400 mt-1">正在检查系统初始化状态...</p>
+      </div>
+
+      <!-- First-Run Admin Setup Form -->
+      <form id="setupForm" class="space-y-4 hidden" novalidate>
+        <div>
+          <label for="setupUsername" class="field-label">管理员用户名</label>
+          <input id="setupUsername" name="username" type="text" class="field-input" placeholder="例如 admin（3-32位字母/数字/下划线）" autocomplete="username" required>
+        </div>
+        <div>
+          <label for="setupDisplayName" class="field-label">显示名称</label>
+          <input id="setupDisplayName" name="displayName" type="text" class="field-input" placeholder="例如 系统管理员">
+        </div>
+        <div>
+          <label for="setupPassword" class="field-label">设置管理员密码</label>
+          <input id="setupPassword" name="password" type="password" class="field-input" placeholder="至少 6 位字符" autocomplete="new-password" required>
+        </div>
+        <div>
+          <label for="setupConfirmPassword" class="field-label">确认密码</label>
+          <input id="setupConfirmPassword" name="confirmPassword" type="password" class="field-input" placeholder="再次输入密码" autocomplete="new-password" required>
+        </div>
+        <p id="setupError" class="text-sm text-danger hidden" role="alert"></p>
+        <button type="submit" class="btn-primary w-full py-2.5">创建管理员账号并进入后台</button>
+      </form>
+
+      <!-- Standard Admin Login Form -->
+      <form id="loginForm" class="space-y-4 hidden" novalidate>
+        <div>
+          <label for="loginUsername" class="field-label">用户名</label>
+          <input id="loginUsername" name="username" type="text" class="field-input" placeholder="请输入管理员用户名" autocomplete="username" required>
+        </div>
+        <div>
+          <label for="loginPassword" class="field-label">密码</label>
+          <input id="loginPassword" name="password" type="password" class="field-input" placeholder="请输入密码" autocomplete="current-password" required>
+        </div>
+        <p id="loginError" class="text-sm text-danger hidden" role="alert"></p>
+        <button type="submit" class="btn-primary w-full py-2.5">登录管理后台</button>
+      </form>
+
+      <!-- Non-admin Notice -->
+      <div id="forbiddenNotice" class="hidden space-y-4">
+        <p class="text-sm text-warn">当前登录账号为普通用户，无权访问管理后台。请返回前台观影或切换管理员账号登录。</p>
+        <div class="flex items-center gap-3">
+          <a href="/" class="btn-primary flex-1 text-center">返回前台</a>
+          <button id="switchAccountBtn" type="button" class="btn-secondary flex-1">切换账号</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Admin Application Shell -->
+  <div id="adminApp" class="admin-shell hidden">
+    <div id="sidebarScrim" class="sidebar-scrim"></div>
+
+    <aside id="adminSidebar" class="admin-sidebar" aria-label="后台主导航">
+      <div class="px-5 py-4 border-b border-slate-800/80 flex items-center justify-between">
+        <a href="/" class="flex items-center gap-2.5 text-slate-100 font-bold text-base tracking-tight whitespace-nowrap shrink-0">
+          <svg class="w-5 h-5 text-sky-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+          </svg>
+          <span>LibreTV 控制台</span>
+        </a>
+      </div>
+
+      <nav class="p-3 space-y-1 flex-1 overflow-y-auto" aria-label="管理模块">
+        <button type="button" class="nav-item active" data-tab="overview">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 13h8V3H3v10zm10 8h8V11h-8v10zM3 21h8v-6H3v6zm10-18v6h8V3h-8z"/></svg>
+          <span>概览仪表盘</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="users">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+          <span>用户管理</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="groups">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>
+          <span>权限组与开关授权</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="sources">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"/></svg>
+          <span>数据源管理</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="settings">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/></svg>
+          <span>全局设置与存储</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="logs">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+          <span>观看与搜索记录</span>
+        </button>
+      </nav>
+
+      <div class="p-4 border-t border-slate-800/80 text-xs text-slate-400">
+        <div class="flex items-center justify-between gap-2">
+          <span id="sidebarAdminName" class="text-slate-200 font-medium truncate">管理员</span>
+          <button id="sidebarLogoutBtn" type="button" class="text-slate-400 hover:text-white whitespace-nowrap shrink-0">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="admin-main">
+      <header class="admin-topbar">
+        <div class="flex items-center gap-3 min-w-0">
+          <button id="mobileMenuBtn" type="button" class="btn-secondary mobile-menu-btn px-2.5 py-1.5" aria-label="打开导航菜单">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
+          <div class="flex items-center gap-2 text-sm truncate">
+            <span class="text-slate-400">管理后台</span>
+            <span class="text-slate-600" aria-hidden="true">/</span>
+            <span id="topbarBreadcrumb" class="font-semibold text-slate-100 truncate">概览仪表盘</span>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-3 shrink-0">
+          <a href="/" class="btn-secondary">返回前台观影</a>
+        </div>
+      </header>
+
+      <main class="admin-content">
+        <!-- SECTION 1: OVERVIEW -->
+        <section id="tab-overview" class="space-y-6">
+          <div class="kpi-strip" data-testid="overview-kpis">
+            <div class="kpi-cell">
+              <div class="kpi-label">用户总数</div>
+              <div id="kpiTotalUsers" class="kpi-value tabular-nums">0</div>
+              <div id="kpiActiveUsersSub" class="kpi-sub">启用账号 0 · 权限组 0</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label">启用数据源</div>
+              <div id="kpiEnabledSources" class="kpi-value tabular-nums">0</div>
+              <div id="kpiTotalSourcesSub" class="kpi-sub">总计 0 个数据源</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label">观看历史（保留窗口内）</div>
+              <div id="kpiWatchHistory" class="kpi-value tabular-nums">0</div>
+              <div id="kpiWatchRetentionSub" class="kpi-sub">默认保留 30 天</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label">搜索记录（保留窗口内）</div>
+              <div id="kpiSearchLogs" class="kpi-value tabular-nums">0</div>
+              <div id="kpiSearchRetentionSub" class="kpi-sub">默认保留 7 天</div>
+            </div>
+          </div>
+
+          <div class="surface-panel">
+            <div class="surface-header">
+              <div>
+                <h2 class="text-base font-semibold text-slate-100">存储架构与自动保留策略</h2>
+                <p id="overviewStorageDesc" class="text-xs text-slate-400 mt-0.5">Cloudflare D1 SQLite 主存储</p>
+              </div>
+              <button id="overviewPruneBtn" type="button" class="btn-secondary">立即清理过期记录</button>
+            </div>
+            <div class="p-5 grid grid-cols-1 md:grid-cols-3 gap-6 text-sm">
+              <div>
+                <div class="text-xs text-slate-400 mb-1">当前主存储引擎</div>
+                <div id="overviewStorageEngine" class="font-semibold text-slate-100">Cloudflare D1 (SQLite)</div>
+              </div>
+              <div>
+                <div class="text-xs text-slate-400 mb-1">Workers KV 缓存层</div>
+                <div id="overviewKvStatus" class="font-semibold text-slate-200">可选加速（未绑定时直连 D1）</div>
+              </div>
+              <div>
+                <div class="text-xs text-slate-400 mb-1">当前记录保留周期</div>
+                <div id="overviewRetentionText" class="font-semibold text-slate-100 tabular-nums">观看历史 30 天 · 搜索 7 天</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div class="surface-panel">
+              <div class="surface-header">
+                <h2 class="text-base font-semibold text-slate-100">近期用户观看历史</h2>
+                <button type="button" class="btn-text" data-jump-tab="logs" data-log-subtab="watch">查看全部记录</button>
+              </div>
+              <div class="data-table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>用户</th>
+                      <th>影片 / 集数</th>
+                      <th>播放进度</th>
+                      <th class="num-col">观看时间</th>
+                    </tr>
+                  </thead>
+                  <tbody id="overviewRecentWatchBody">
+                    <tr><td colspan="4" class="text-center text-slate-500 py-8">加载中...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="surface-panel">
+              <div class="surface-header">
+                <h2 class="text-base font-semibold text-slate-100">近 7 天热门搜索词</h2>
+                <button type="button" class="btn-text" data-jump-tab="logs" data-log-subtab="search">查看搜索日志</button>
+              </div>
+              <div class="data-table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>关键词</th>
+                      <th class="num-col">搜索次数</th>
+                      <th class="num-col">最近搜索</th>
+                    </tr>
+                  </thead>
+                  <tbody id="overviewTopKeywordsBody">
+                    <tr><td colspan="3" class="text-center text-slate-500 py-8">加载中...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SECTION 2: USERS -->
+        <section id="tab-users" class="space-y-4 hidden">
+          <div class="surface-panel">
+            <div class="surface-header">
+              <div>
+                <h2 class="text-base font-semibold text-slate-100">用户管理与定向开关授权</h2>
+                <p class="text-xs text-slate-400 mt-0.5">绑定权限组，或按指定用户单独覆盖功能开关、数据源范围及开放用户自控权限</p>
+              </div>
+              <button id="openCreateUserBtn" type="button" class="btn-primary">新建用户</button>
+            </div>
+            <div class="p-4 border-b border-slate-800/80 flex flex-wrap items-center gap-3">
+              <input id="userSearchInput" type="search" class="field-input max-w-xs" placeholder="搜索用户名或昵称..." aria-label="搜索用户">
+              <select id="userRoleFilter" class="field-select w-36" aria-label="按角色筛选">
+                <option value="">全部角色</option>
+                <option value="admin">管理员</option>
+                <option value="user">普通用户</option>
+              </select>
+              <select id="userGroupFilter" class="field-select w-44" aria-label="按权限组筛选">
+                <option value="">全部权限组</option>
+              </select>
+              <button id="refreshUsersBtn" type="button" class="btn-secondary">筛选</button>
+            </div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>用户</th>
+                    <th>角色</th>
+                    <th>绑定权限组</th>
+                    <th>个性化开关 / 覆盖</th>
+                    <th>状态</th>
+                    <th class="num-col">最近登录</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="usersTableBody">
+                  <tr><td colspan="7" class="text-center text-slate-500 py-8">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- SECTION 3: PERMISSION GROUPS -->
+        <section id="tab-groups" class="space-y-4 hidden">
+          <div class="surface-panel">
+            <div class="surface-header">
+              <div>
+                <h2 class="text-base font-semibold text-slate-100">权限组管理</h2>
+                <p class="text-xs text-slate-400 mt-0.5">定义权限模板，控制各组可用的数据源范围、强制默认开关，以及允许组内用户自行调节的开关白名单</p>
+              </div>
+              <button id="openCreateGroupBtn" type="button" class="btn-primary">新建权限组</button>
+            </div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>权限组名称</th>
+                    <th>数据源权限</th>
+                    <th>开放给用户自控的开关</th>
+                    <th class="num-col">绑定用户数</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="groupsTableBody">
+                  <tr><td colspan="5" class="text-center text-slate-500 py-8">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- SECTION 4: DATA SOURCES -->
+        <section id="tab-sources" class="space-y-4 hidden">
+          <div class="surface-panel">
+            <div class="surface-header">
+              <div>
+                <h2 class="text-base font-semibold text-slate-100">数据源管理</h2>
+                <p class="text-xs text-slate-400 mt-0.5">原前台所有内置与自定义 API 数据源已全部迁移至此处集中管控</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="runHealthCheckAllBtn" type="button" class="btn-secondary">立即全量巡检</button>
+                <button id="batchEnableNormalBtn" type="button" class="btn-secondary">仅启用普通源</button>
+                <button id="batchEnableAllBtn" type="button" class="btn-secondary">全部启用</button>
+                <button id="batchDisableAllBtn" type="button" class="btn-secondary">全部停用</button>
+                <button id="openCreateSourceBtn" type="button" class="btn-primary">添加数据源</button>
+              </div>
+            </div>
+            <div id="sourceHealthBanner" class="px-5 py-3 border-b border-slate-800/80 bg-slate-900/40 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <div id="sourceHealthPolicyText">后台自动检查：每 30 分钟自动检测 · 连续失败 ≥ 3 次自动禁用 1 天（24 小时）</div>
+              <div id="sourceHealthLastRunText" class="tabular-nums text-slate-500">尚未执行后台巡检</div>
+            </div>
+            <div class="p-4 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+              <div class="segmented-group" role="tablist" aria-label="数据源分类筛选">
+                <button type="button" class="segmented-btn active" data-source-filter="all">全部</button>
+                <button type="button" class="segmented-btn" data-source-filter="normal">普通源</button>
+                <button type="button" class="segmented-btn" data-source-filter="adult">成人源</button>
+                <button type="button" class="segmented-btn" data-source-filter="enabled">已启用</button>
+                <button type="button" class="segmented-btn" data-source-filter="disabled">已停用</button>
+                <button type="button" class="segmented-btn" data-source-filter="auto_disabled">自动禁用</button>
+              </div>
+              <input id="sourceSearchInput" type="search" class="field-input max-w-xs" placeholder="搜索数据源名称、标识或地址..." aria-label="搜索数据源">
+            </div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>数据源名称 / 标识</th>
+                    <th>分类</th>
+                    <th>API 地址</th>
+                    <th class="num-col">排序</th>
+                    <th>连通检测</th>
+                    <th>启用状态</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="sourcesTableBody">
+                  <tr><td colspan="7" class="text-center text-slate-500 py-8">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- SECTION 5: GLOBAL SETTINGS & STORAGE -->
+        <section id="tab-settings" class="space-y-6 hidden">
+          <form id="globalSettingsForm" class="space-y-6">
+            <div class="surface-panel">
+              <div class="surface-header">
+                <div>
+                  <h2 class="text-base font-semibold text-slate-100">全局站点与功能开关默认值</h2>
+                  <p class="text-xs text-slate-400 mt-0.5">原前台所有功能开关统一由管理员在此控制；未被权限组或个人覆盖的用户将继承以下配置</p>
+                </div>
+                <button type="submit" class="btn-primary">保存全部设置</button>
+              </div>
+              <div class="p-5 space-y-6">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label for="settingSiteName" class="field-label">站点名称</label>
+                    <input id="settingSiteName" type="text" class="field-input" placeholder="LibreTV">
+                  </div>
+                  <div>
+                    <label for="settingSiteDescription" class="field-label">站点口号</label>
+                    <input id="settingSiteDescription" type="text" class="field-input" placeholder="自由观影，畅享精彩">
+                  </div>
+                </div>
+
+                <div class="border-t border-slate-800/80 pt-5">
+                  <h3 class="text-sm font-semibold text-slate-200 mb-3">全局功能开关策略</h3>
+                  <div id="globalSwitchesList" class="divide-y divide-slate-800/70"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="surface-panel">
+              <div class="surface-header">
+                <div>
+                  <h2 class="text-base font-semibold text-slate-100">数据源后台自动检查与熔断策略</h2>
+                  <p class="text-xs text-slate-400 mt-0.5">后台定时巡检启用中的数据源，连续失败达到阈值后自动禁用并在期满后自动恢复</p>
+                </div>
+                <label class="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                  <span>开启后台自动检查</span>
+                  <span class="toggle-switch">
+                    <input id="settingAutoHealthCheckEnabled" type="checkbox" checked aria-label="开启后台自动检查">
+                    <span class="toggle-track"></span>
+                    <span class="toggle-thumb"></span>
+                  </span>
+                </label>
+              </div>
+              <div class="p-5 grid grid-cols-1 md:grid-cols-3 gap-6">
+                <div>
+                  <label for="settingHealthCheckIntervalMinutes" class="field-label">自动检查间隔（分钟）</label>
+                  <input id="settingHealthCheckIntervalMinutes" type="number" min="5" max="1440" class="field-input tabular-nums" value="30">
+                  <p class="text-xs text-slate-500 mt-1.5">默认每 30 分钟巡检一次已启用数据源</p>
+                </div>
+                <div>
+                  <label for="settingHealthCheckFailureThreshold" class="field-label">连续失败禁用阈值（次）</label>
+                  <input id="settingHealthCheckFailureThreshold" type="number" min="1" max="20" class="field-input tabular-nums" value="3">
+                  <p class="text-xs text-slate-500 mt-1.5">连续失败达到该次数（默认 3 次）即触发自动禁用</p>
+                </div>
+                <div>
+                  <label for="settingHealthCheckDisableHours" class="field-label">自动禁用时长（小时）</label>
+                  <input id="settingHealthCheckDisableHours" type="number" min="1" max="168" class="field-input tabular-nums" value="24">
+                  <p class="text-xs text-slate-500 mt-1.5">默认 24 小时（1 天），到期后自动重新启用</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="surface-panel">
+              <div class="surface-header">
+                <div>
+                  <h2 class="text-base font-semibold text-slate-100">Cloudflare 存储方案与记录保留策略</h2>
+                  <p class="text-xs text-slate-400 mt-0.5">主库采用 Cloudflare D1 SQLite 保证关系查询与事务一致性，配合可选 Workers KV 加速缓存</p>
+                </div>
+                <button id="settingsPruneBtn" type="button" class="btn-secondary">立即清理过期记录</button>
+              </div>
+              <div class="p-5 grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div>
+                  <label for="settingWatchRetentionDays" class="field-label">用户观看历史保留天数（默认 30 天）</label>
+                  <input id="settingWatchRetentionDays" type="number" min="1" max="3650" class="field-input tabular-nums" value="30">
+                  <p class="text-xs text-slate-500 mt-1.5">超过保留天数的用户观影历史与播放进度记录将被自动清理</p>
+                </div>
+                <div>
+                  <label for="settingSearchRetentionDays" class="field-label">用户搜索记录保留天数（默认 7 天）</label>
+                  <input id="settingSearchRetentionDays" type="number" min="1" max="3650" class="field-input tabular-nums" value="7">
+                  <p class="text-xs text-slate-500 mt-1.5">超过保留天数的搜索关键词日志将被自动清理，前台最近搜索同步遵循该周期</p>
+                </div>
+              </div>
+              <div class="px-5 pb-5 border-t border-slate-800/80 pt-4 text-xs text-slate-400 space-y-1.5">
+                <div class="font-medium text-slate-300">Cloudflare Pages / Workers 部署绑定说明（在控制台「绑定」配置，CLI 参考 wrangler.toml.example）：</div>
+                <div>1. D1 数据库绑定名称：<span class="tabular-nums text-slate-200">DB</span>，执行 <span class="tabular-nums text-slate-200">migrations/0001_init.sql</span> 初始化全部关系表（含观看历史与搜索日志表）。</div>
+                <div>2. Workers KV 绑定名称（可选）：<span class="tabular-nums text-slate-200">LIBRETV_PROXY_KV</span>，用于缓存 M3U8 代理响应与用户生效配置快照。</div>
+              </div>
+            </div>
+          </form>
+
+          <div class="surface-panel">
+            <div class="surface-header">
+              <div>
+                <h2 class="text-base font-semibold text-slate-100">配置备份、迁移与导入导出</h2>
+                <p class="text-xs text-slate-400 mt-0.5">支持导出完整后台配置，并兼容导入旧版 LibreTV 前台导出的 JSON 配置文件</p>
+              </div>
+              <div class="flex items-center gap-2">
+                <button id="exportConfigBtn" type="button" class="btn-secondary">导出后台配置 JSON</button>
+                <label class="btn-primary cursor-pointer">
+                  导入配置文件 JSON
+                  <input id="importConfigFile" type="file" accept=".json,application/json" class="hidden">
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SECTION 6: WATCH HISTORY & SEARCH LOGS -->
+        <section id="tab-logs" class="space-y-4 hidden">
+          <div class="surface-panel">
+            <div class="surface-header">
+              <div class="segmented-group" role="tablist" aria-label="记录类型切换">
+                <button type="button" class="segmented-btn active" data-log-tab="watch">观看历史（30 天）</button>
+                <button type="button" class="segmented-btn" data-log-tab="search">搜索记录（7 天）</button>
+              </div>
+              <button id="logsPruneBtn" type="button" class="btn-secondary">清理过期记录</button>
+            </div>
+
+            <div class="p-4 border-b border-slate-800/80 flex flex-wrap items-center gap-3">
+              <input id="logUsernameFilter" type="search" class="field-input w-48" placeholder="按用户名筛选..." aria-label="按用户名筛选记录">
+              <input id="logTitleFilter" type="search" class="field-input w-56" placeholder="按影片名称筛选..." aria-label="按影片名称筛选观看历史">
+              <input id="logKeywordFilter" type="search" class="field-input w-56 hidden" placeholder="按搜索关键词筛选..." aria-label="按搜索关键词筛选">
+              <button id="logSearchBtn" type="button" class="btn-secondary">查询</button>
+              <span id="logRetentionBadge" class="text-xs text-slate-400 ml-auto tabular-nums">共 0 条记录</span>
+            </div>
+
+            <!-- Watch History Table -->
+            <div id="watchHistoryWrap" class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>最后观看时间</th>
+                    <th>用户</th>
+                    <th>影片名称 / 集数</th>
+                    <th>播放进度</th>
+                    <th>数据源</th>
+                    <th>IP 地址</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="watchHistoryBody">
+                  <tr><td colspan="7" class="text-center text-slate-500 py-8">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- Search Logs Table -->
+            <div id="searchLogsWrap" class="data-table-wrap hidden">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>用户</th>
+                    <th>搜索关键词</th>
+                    <th class="num-col">命中结果数</th>
+                    <th class="num-col">查询源数</th>
+                    <th>IP 地址</th>
+                  </tr>
+                </thead>
+                <tbody id="searchLogsBody">
+                  <tr><td colspan="6" class="text-center text-slate-500 py-8">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="p-4 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
+              <span id="logPageInfo" class="tabular-nums">第 1 页</span>
+              <div class="flex items-center gap-2">
+                <button id="logPrevBtn" type="button" class="btn-secondary py-1.5 px-3">上一页</button>
+                <button id="logNextBtn" type="button" class="btn-secondary py-1.5 px-3">下一页</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL: USER CREATE / EDIT & PER-USER POLICY -->
+  <div id="userModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="userModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="userModalTitle" class="text-base font-semibold text-slate-100">新建用户</h3>
+        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="userModal" aria-label="关闭用户弹窗">关闭</button>
+      </div>
+      <form id="userForm" class="flex flex-col flex-1 min-h-0">
+        <div class="modal-body space-y-5">
+          <input type="hidden" id="userEditId">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label for="userFormUsername" class="field-label">用户名</label>
+              <input id="userFormUsername" type="text" class="field-input" placeholder="3-32位字母/数字/下划线" required>
+            </div>
+            <div>
+              <label for="userFormDisplayName" class="field-label">显示名称</label>
+              <input id="userFormDisplayName" type="text" class="field-input" placeholder="例如 张三">
+            </div>
+            <div>
+              <label for="userFormPassword" class="field-label">密码 <span id="userPasswordHint" class="text-slate-500 font-normal">(至少6位)</span></label>
+              <input id="userFormPassword" type="password" class="field-input" placeholder="请输入密码" autocomplete="new-password">
+            </div>
+            <div>
+              <label for="userFormRole" class="field-label">角色</label>
+              <select id="userFormRole" class="field-select">
+                <option value="user">普通用户</option>
+                <option value="admin">管理员</option>
+              </select>
+            </div>
+            <div>
+              <label for="userFormGroup" class="field-label">绑定权限组</label>
+              <select id="userFormGroup" class="field-select"></select>
+            </div>
+            <div>
+              <label for="userFormStatus" class="field-label">账号状态</label>
+              <select id="userFormStatus" class="field-select">
+                <option value="active">正常启用</option>
+                <option value="disabled">已禁用</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="border-t border-slate-800/80 pt-4 space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <h4 class="text-sm font-semibold text-slate-200">按指定用户开放/覆盖功能开关</h4>
+                <p class="text-xs text-slate-400">留作“继承权限组”则自动跟随所绑定权限组策略；也可针对该用户单独开启/关闭或开放自控权</p>
+              </div>
+            </div>
+            <div id="userSwitchOverridesContainer" class="divide-y divide-slate-800/70"></div>
+          </div>
+
+          <div class="border-t border-slate-800/80 pt-4 space-y-3">
+            <h4 class="text-sm font-semibold text-slate-200">指定用户数据源权限覆盖</h4>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label for="userFormAllowAdult" class="field-label">成人/黄色资源站权限</label>
+                <select id="userFormAllowAdult" class="field-select">
+                  <option value="inherit">继承权限组</option>
+                  <option value="allow">允许访问成人源</option>
+                  <option value="deny">禁止访问成人源</option>
+                </select>
+              </div>
+              <div>
+                <label for="userFormSourceMode" class="field-label">数据源访问范围</label>
+                <select id="userFormSourceMode" class="field-select">
+                  <option value="inherit">继承权限组</option>
+                  <option value="all">全部已启用数据源 (*)</option>
+                  <option value="custom">仅限下方勾选数据源</option>
+                </select>
+              </div>
+            </div>
+            <div id="userCustomSourcesWrap" class="hidden bg-slate-950/70 border border-slate-800 rounded-md p-3 max-h-40 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-2"></div>
+          </div>
+
+          <p id="userFormError" class="text-sm text-danger hidden" role="alert"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="userModal">取消</button>
+          <button type="submit" class="btn-primary">保存用户配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: PERMISSION GROUP CREATE / EDIT -->
+  <div id="groupModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="groupModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="groupModalTitle" class="text-base font-semibold text-slate-100">新建权限组</h3>
+        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="groupModal" aria-label="关闭权限组弹窗">关闭</button>
+      </div>
+      <form id="groupForm" class="flex flex-col flex-1 min-h-0">
+        <div class="modal-body space-y-5">
+          <input type="hidden" id="groupEditId">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label for="groupFormName" class="field-label">权限组名称</label>
+              <input id="groupFormName" type="text" class="field-input" placeholder="例如 家庭成员组" required>
+            </div>
+            <div class="flex items-end pb-2">
+              <label class="inline-flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <input id="groupFormIsDefault" type="checkbox" class="rounded border-slate-600 bg-slate-900">
+                设为新用户默认权限组
+              </label>
+            </div>
+          </div>
+          <div>
+            <label for="groupFormDesc" class="field-label">权限组说明</label>
+            <input id="groupFormDesc" type="text" class="field-input" placeholder="简要说明该组面向的用户群体与策略">
+          </div>
+
+          <div class="border-t border-slate-800/80 pt-4 space-y-3">
+            <h4 class="text-sm font-semibold text-slate-200">功能开关策略与自控权授权</h4>
+            <p class="text-xs text-slate-400">勾选“开放给用户自控”后，该组用户可在前台个人偏好面板自行切换该开关；未勾选则由管理员强制锁定</p>
+            <div id="groupSwitchesMatrix" class="divide-y divide-slate-800/70"></div>
+          </div>
+
+          <div class="border-t border-slate-800/80 pt-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h4 class="text-sm font-semibold text-slate-200">数据源权限范围</h4>
+              <label class="inline-flex items-center gap-2 text-xs text-rose-300 cursor-pointer">
+                <input id="groupFormAllowAdult" type="checkbox" class="rounded border-slate-600 bg-slate-900">
+                允许访问成人/黄色资源站
+              </label>
+            </div>
+            <div class="flex items-center gap-4 text-sm">
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input type="radio" name="groupSourceMode" value="all" checked>
+                全部已启用数据源 (*)
+              </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input type="radio" name="groupSourceMode" value="custom">
+                指定授权数据源
+              </label>
+            </div>
+            <div id="groupCustomSourcesWrap" class="hidden bg-slate-950/70 border border-slate-800 rounded-md p-3 max-h-40 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-2"></div>
+          </div>
+
+          <p id="groupFormError" class="text-sm text-danger hidden" role="alert"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="groupModal">取消</button>
+          <button type="submit" class="btn-primary">保存权限组</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: DATA SOURCE CREATE / EDIT -->
+  <div id="sourceModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sourceModalTitle">
+    <div class="modal-dialog" style="max-width: 560px;">
+      <div class="modal-header">
+        <h3 id="sourceModalTitle" class="text-base font-semibold text-slate-100">添加数据源</h3>
+        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="sourceModal" aria-label="关闭数据源弹窗">关闭</button>
+      </div>
+      <form id="sourceForm" class="flex flex-col flex-1 min-h-0">
+        <div class="modal-body space-y-4">
+          <input type="hidden" id="sourceEditId">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label for="sourceFormName" class="field-label">数据源名称</label>
+              <input id="sourceFormName" type="text" class="field-input" placeholder="例如 极速影视资源" required>
+            </div>
+            <div>
+              <label for="sourceFormCode" class="field-label">唯一标识代码</label>
+              <input id="sourceFormCode" type="text" class="field-input tabular-nums" placeholder="例如 jisu_custom">
+            </div>
+          </div>
+          <div>
+            <label for="sourceFormApiUrl" class="field-label">API 接口地址</label>
+            <input id="sourceFormApiUrl" type="url" class="field-input tabular-nums" placeholder="https://example.com/api.php/provide/vod" required>
+          </div>
+          <div>
+            <label for="sourceFormDetailUrl" class="field-label">Detail 页面基础地址（可选）</label>
+            <input id="sourceFormDetailUrl" type="url" class="field-input tabular-nums" placeholder="https://example.com">
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+            <div>
+              <label for="sourceFormSortOrder" class="field-label">排序权重（越小越靠前）</label>
+              <input id="sourceFormSortOrder" type="number" class="field-input tabular-nums" value="100">
+            </div>
+            <div class="space-y-2 pt-4">
+              <label class="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <input id="sourceFormEnabled" type="checkbox" checked>
+                启用此数据源
+              </label>
+              <label class="flex items-center gap-2 text-sm text-rose-300 cursor-pointer">
+                <input id="sourceFormIsAdult" type="checkbox">
+                标记为成人/黄色资源站
+              </label>
+            </div>
+          </div>
+          <p id="sourceFormError" class="text-sm text-danger hidden" role="alert"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="sourceModal">取消</button>
+          <button type="submit" class="btn-primary">保存数据源</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="adminToast" class="admin-toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="js/admin.js?v=20261215"></script>
+</body>
+</html>

@@ -1169,6 +1169,24 @@ function saveToHistory() {
         localStorage.setItem('viewingHistory', JSON.stringify(history));
     } catch (e) {
     }
+
+    // 同步观看历史与当前集数/播放进度到管理后台
+    if (window.LibreAuth && typeof window.LibreAuth.recordWatchHistory === 'function') {
+        const resolvedSourceName =
+            (window.API_SITES && sourceCode && window.API_SITES[sourceCode]?.name) || sourceName || sourceCode || '';
+        window.LibreAuth.recordWatchHistory({
+            showIdentifier: videoInfo.showIdentifier,
+            vodId: videoInfo.vod_id,
+            title: videoInfo.title,
+            episodeIndex: videoInfo.episodeIndex,
+            totalEpisodes: videoInfo.episodes.length || 1,
+            sourceCode: videoInfo.sourceCode,
+            sourceName: resolvedSourceName,
+            playbackPosition: Number.isFinite(videoInfo.playbackPosition) ? videoInfo.playbackPosition : 0,
+            duration: Number.isFinite(videoInfo.duration) ? videoInfo.duration : 0,
+            playUrl: videoInfo.url,
+        });
+    }
 }
 
 // 显示恢复位置提示
@@ -1261,6 +1279,28 @@ function saveCurrentProgress() {
                         history[idx].duration = duration;
                         history[idx].timestamp = Date.now();
                         localStorage.setItem('viewingHistory', JSON.stringify(history));
+
+                        // 同步播放进度到后台观看历史
+                        if (window.LibreAuth && typeof window.LibreAuth.recordWatchHistory === 'function') {
+                            const item = history[idx];
+                            const resolvedSourceName =
+                                (window.API_SITES && item.sourceCode && window.API_SITES[item.sourceCode]?.name) ||
+                                item.sourceName ||
+                                item.sourceCode ||
+                                '';
+                            window.LibreAuth.recordWatchHistory({
+                                showIdentifier: item.showIdentifier,
+                                vodId: item.vod_id || '',
+                                title: item.title,
+                                episodeIndex: item.episodeIndex ?? currentEpisodeIndex ?? 0,
+                                totalEpisodes: Array.isArray(item.episodes) && item.episodes.length > 0 ? item.episodes.length : 1,
+                                sourceCode: item.sourceCode || '',
+                                sourceName: resolvedSourceName,
+                                playbackPosition: currentTime,
+                                duration: duration,
+                                playUrl: item.url || '',
+                            });
+                        }
                     }
                 }
             }
@@ -1685,7 +1725,7 @@ async function showSwitchResourceModal() {
                          onerror="this.src='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjNjY2IiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iMiIgcnk9IjIiPjwvcmVjdD48cGF0aCBkPSJNMjEgMTV2NGEyIDIgMCAwIDEtMiAySDVhMiAyIDAgMCAxLTItMnYtNCI+PC9wYXRoPjxwb2x5bGluZSBwb2ludHM9IjE3IDggMTIgMyA3IDgiPjwvcG9seWxpbmU+PHBhdGggZD0iTTEyIDN2MTIiPjwvcGF0aD48L3N2Zz4='">
                     
                     <!-- 速率显示在图片右上角 -->
-                    <div class="absolute top-1 right-1 speed-badge bg-black bg-opacity-75">
+                    <div class="absolute top-1 right-1 speed-badge bg-black/75">
                         ${formatSpeedDisplay(speedResult)}
                     </div>
                 </div>
@@ -1698,7 +1738,7 @@ async function showSwitchResourceModal() {
                 </div>
                 ${isCurrentSource ? `
                     <div class="absolute inset-0 flex items-center justify-center">
-                        <div class="bg-blue-600 bg-opacity-75 rounded-lg px-2 py-0.5 text-xs text-white font-medium">
+                        <div class="bg-blue-600/75 rounded-lg px-2 py-0.5 text-xs text-white font-medium">
                             当前播放
                         </div>
                     </div>

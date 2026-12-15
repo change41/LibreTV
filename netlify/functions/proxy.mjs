@@ -1,6 +1,5 @@
 // /netlify/functions/proxy.mjs - Netlify Function (ES Module)
 
-import fetch from 'node-fetch';
 import { URL } from 'url'; // Use Node.js built-in URL
 import crypto from 'crypto'; // 导入 crypto 模块用于密码哈希
 

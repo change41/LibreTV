@@ -1,131 +1,93 @@
 // functions/proxy/[[path]].js
+import { extractSessionToken } from '../../lib/auth.mjs';
+import { getSessionUser } from '../../lib/admin-service.mjs';
+import { isSafeExternalUrl } from '../../lib/policy-engine.mjs';
 
-// --- 配置 (现在从 Cloudflare 环境变量读取) ---
-// 在 Cloudflare Pages 设置 -> 函数 -> 环境变量绑定 中设置以下变量:
-// CACHE_TTL (例如 86400)
-// MAX_RECURSION (例如 5)
-// FILTER_DISCONTINUITY (不再需要，设为 false 或移除)
-// USER_AGENTS_JSON (例如 ["UA1", "UA2"]) - JSON 字符串数组
-// DEBUG (例如 false 或 true)
-// PASSWORD (例如 "your_password") - 鉴权密码
-// --- 配置结束 ---
+// --- 配置 (从 Cloudflare 环境变量读取) ---
+// D1 绑定: DB (用于校验登录用户会话)
+// KV 绑定: LIBRETV_PROXY_KV (可选，用于缓存 M3U8 与代理响应)
+// 环境变量: CACHE_TTL, MAX_RECURSION, USER_AGENTS_JSON, DEBUG
 
-// --- 常量 (之前在 config.js 中，现在移到这里，因为它们与代理逻辑相关) ---
 const MEDIA_FILE_EXTENSIONS = [
     '.mp4', '.webm', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.f4v', '.m4v', '.3gp', '.3g2', '.ts', '.mts', '.m2ts',
     '.mp3', '.wav', '.ogg', '.aac', '.m4a', '.flac', '.wma', '.alac', '.aiff', '.opus',
     '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.svg', '.avif', '.heic'
 ];
 const MEDIA_CONTENT_TYPES = ['video/', 'audio/', 'image/'];
-// --- 常量结束 ---
-
 
 /**
  * 主要的 Pages Function 处理函数
  * 拦截发往 /proxy/* 的请求
  */
 export async function onRequest(context) {
-    const { request, env, next, waitUntil } = context; // next 和 waitUntil 可能需要
+    const { request, env, waitUntil } = context;
     const url = new URL(request.url);
 
-    // 验证鉴权（主函数调用）
+    // 验证会话鉴权（优先校验 D1 登录会话，兼容可选旧版 PASSWORD 参数）
     const isValidAuth = await validateAuth(request, env);
     if (!isValidAuth) {
         return new Response(JSON.stringify({
             success: false,
-            error: '代理访问未授权：请检查密码配置或鉴权参数'
-        }), { 
+            error: '代理访问未授权：请先登录账号'
+        }), {
             status: 401,
             headers: {
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-                'Access-Control-Allow-Headers': '*',
-                'Content-Type': 'application/json'
+                'Content-Type': 'application/json; charset=utf-8'
             }
         });
     }
 
     // --- 从环境变量读取配置 ---
     const DEBUG_ENABLED = (env.DEBUG === 'true');
-    const CACHE_TTL = parseInt(env.CACHE_TTL || '86400'); // 默认 24 小时
-    const MAX_RECURSION = parseInt(env.MAX_RECURSION || '5'); // 默认 5 层
-    // 广告过滤已移至播放器处理，代理不再执行
-    let USER_AGENTS = [ // 提供一个基础的默认值
+    const CACHE_TTL = parseInt(env.CACHE_TTL || '86400', 10);
+    const MAX_RECURSION = parseInt(env.MAX_RECURSION || '5', 10);
+    let USER_AGENTS = [
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
     ];
     try {
-        // 尝试从环境变量解析 USER_AGENTS_JSON
         const agentsJson = env.USER_AGENTS_JSON;
         if (agentsJson) {
             const parsedAgents = JSON.parse(agentsJson);
             if (Array.isArray(parsedAgents) && parsedAgents.length > 0) {
                 USER_AGENTS = parsedAgents;
-            } else {
-                 logDebug("环境变量 USER_AGENTS_JSON 格式无效或为空，使用默认值");
             }
         }
-    } catch (e) {
-        logDebug(`解析环境变量 USER_AGENTS_JSON 失败: ${e.message}，使用默认值`);
+    } catch {
+        // Use default UA
     }
-    // --- 配置读取结束 ---
 
-
-    // --- 辅助函数 ---
-
-    // 验证代理请求的鉴权
-    async function validateAuth(request, env) {
-        const url = new URL(request.url);
-        const authHash = url.searchParams.get('auth');
-        const timestamp = url.searchParams.get('t');
-        
-        // 获取服务器端密码
-        const serverPassword = env.PASSWORD;
-        if (!serverPassword) {
-            console.error('服务器未设置 PASSWORD 环境变量，代理访问被拒绝');
-            return false;
-        }
-        
-        // 使用 SHA-256 哈希算法（与其他平台保持一致）
-        // 在 Cloudflare Workers 中使用 crypto.subtle
-        try {
-            const encoder = new TextEncoder();
-            const data = encoder.encode(serverPassword);
-            const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-            const hashArray = Array.from(new Uint8Array(hashBuffer));
-            const serverPasswordHash = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-            
-            if (!authHash || authHash !== serverPasswordHash) {
-                console.warn('代理请求鉴权失败：密码哈希不匹配');
-                return false;
+    async function validateAuth(req, bindings) {
+        // 1. Validate D1 user session via HttpOnly cookie or Bearer token
+        if (bindings && bindings.DB) {
+            const { token } = extractSessionToken(req.headers);
+            if (token) {
+                const user = await getSessionUser(bindings.DB, token);
+                if (user) return true;
             }
-        } catch (error) {
-            console.error('计算密码哈希失败:', error);
-            return false;
         }
-        
-        // 验证时间戳（10分钟有效期）
-        if (timestamp) {
-            const now = Date.now();
-            const maxAge = 10 * 60 * 1000; // 10分钟
-            if (now - parseInt(timestamp) > maxAge) {
-                console.warn('代理请求鉴权失败：时间戳过期');
+
+        // 2. Optional legacy fallback when PASSWORD env is explicitly configured
+        const reqUrl = new URL(req.url);
+        const authHash = reqUrl.searchParams.get('auth');
+        const timestamp = reqUrl.searchParams.get('t');
+        const serverPassword = bindings?.PASSWORD;
+        if (serverPassword && authHash) {
+            try {
+                const data = new TextEncoder().encode(serverPassword);
+                const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+                const serverPasswordHash = Array.from(new Uint8Array(hashBuffer))
+                    .map((b) => b.toString(16).padStart(2, '0'))
+                    .join('');
+                if (authHash === serverPasswordHash) {
+                    if (!timestamp || Date.now() - parseInt(timestamp, 10) <= 10 * 60 * 1000) {
+                        return true;
+                    }
+                }
+            } catch {
                 return false;
             }
         }
-        
-        return true;
-    }
-
-    // 验证鉴权（主函数调用）
-    if (!validateAuth(request, env)) {
-        return new Response('Unauthorized', { 
-            status: 401,
-            headers: {
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-                'Access-Control-Allow-Headers': '*'
-            }
-        });
+        return false;
     }
 
     // 输出调试日志 (需要设置 DEBUG: true 环境变量)
@@ -492,9 +454,9 @@ export async function onRequest(context) {
     try {
         const targetUrl = getTargetUrlFromPath(url.pathname);
 
-        if (!targetUrl) {
-            logDebug(`无效的代理请求路径: ${url.pathname}`);
-            return createResponse("无效的代理请求。路径应为 /proxy/<经过编码的URL>", 400);
+        if (!targetUrl || !isSafeExternalUrl(targetUrl)) {
+            logDebug(`无效或不安全的代理请求路径: ${url.pathname}`);
+            return createResponse("无效或不安全的代理目标 URL", 400);
         }
 
         logDebug(`收到代理请求: ${targetUrl}`);

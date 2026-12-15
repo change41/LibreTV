@@ -1,26 +1,86 @@
 import path from 'path';
 import express from 'express';
-import axios from 'axios';
-import cors from 'cors';
+import { Readable } from 'stream';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
+
+import { getLocalDatabase } from './lib/db.mjs';
+import { handleApiRoute } from './lib/router.mjs';
+import { extractSessionToken } from './lib/auth.mjs';
+import { getSessionUser, runSourceHealthCheckSweep } from './lib/admin-service.mjs';
+import { isSafeExternalUrl } from './lib/policy-engine.mjs';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// 启动时自动确保预编译 Tailwind CSS 与最新前端依赖库就绪（兼容容器冷启动仅执行 dev/start 的场景）
+function ensureFrontendAssets() {
+  try {
+    const vendorPairs = [
+      ['node_modules/hls.js/dist/hls.min.js', 'libs/hls.min.js'],
+      ['node_modules/artplayer/dist/artplayer.js', 'libs/artplayer.min.js'],
+      ['node_modules/js-sha256/build/sha256.min.js', 'libs/sha256.min.js'],
+    ];
+    fs.mkdirSync(path.join(__dirname, 'libs'), { recursive: true });
+    for (const [srcRel, destRel] of vendorPairs) {
+      const srcPath = path.join(__dirname, srcRel);
+      const destPath = path.join(__dirname, destRel);
+      if (!fs.existsSync(srcPath)) continue;
+      const needCopy =
+        !fs.existsSync(destPath) || fs.statSync(srcPath).size !== fs.statSync(destPath).size;
+      if (needCopy) {
+        fs.copyFileSync(srcPath, destPath);
+      }
+    }
+
+    const tailwindOut = path.join(__dirname, 'css', 'tailwind.css');
+    const tailwindIn = path.join(__dirname, 'css', 'tailwind-input.css');
+    const cliBin = path.join(__dirname, 'node_modules', '.bin', 'tailwindcss');
+    if (fs.existsSync(tailwindIn) && fs.existsSync(cliBin)) {
+      let needBuildCss = !fs.existsSync(tailwindOut) || fs.statSync(tailwindOut).size < 1024;
+      if (!needBuildCss) {
+        const outMtime = fs.statSync(tailwindOut).mtimeMs;
+        const watchFiles = [
+          tailwindIn,
+          path.join(__dirname, 'index.html'),
+          path.join(__dirname, 'admin.html'),
+          path.join(__dirname, 'player.html'),
+        ];
+        if (watchFiles.some((f) => fs.existsSync(f) && fs.statSync(f).mtimeMs > outMtime)) {
+          needBuildCss = true;
+        }
+      }
+      if (needBuildCss) {
+        execFileSync(cliBin, ['-i', tailwindIn, '-o', tailwindOut, '--minify'], {
+          cwd: __dirname,
+          stdio: 'pipe',
+        });
+        console.log('[Assets] 已自动编译生产版 css/tailwind.css');
+      }
+    }
+  } catch (err) {
+    console.error('[Assets] 自动准备前端静态资源失败:', err.message);
+  }
+}
+
+ensureFrontendAssets();
+
 const config = {
-  port: process.env.PORT || 8080,
+  port: parseInt(process.env.PORT || '3000', 10),
   password: process.env.PASSWORD || '',
-  corsOrigin: process.env.CORS_ORIGIN || '*',
-  timeout: parseInt(process.env.REQUEST_TIMEOUT || '5000'),
-  maxRetries: parseInt(process.env.MAX_RETRIES || '2'),
+  corsOrigin: process.env.CORS_ORIGIN || '',
+  timeout: parseInt(process.env.REQUEST_TIMEOUT || '8000', 10),
+  maxRetries: parseInt(process.env.MAX_RETRIES || '2', 10),
   cacheMaxAge: process.env.CACHE_MAX_AGE || '1d',
-  userAgent: process.env.USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-  debug: process.env.DEBUG === 'true'
+  userAgent:
+    process.env.USER_AGENT ||
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+  debug: process.env.DEBUG === 'true',
 };
 
 const log = (...args) => {
@@ -30,52 +90,154 @@ const log = (...args) => {
 };
 
 const app = express();
+app.set('trust proxy', 1);
 
-app.use(cors({
-  origin: config.corsOrigin,
-  methods: ['GET', 'POST'],
-  allowedHeaders: ['Content-Type', 'Authorization']
-}));
-
+// Security headers (iframe-compatible for preview environments)
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
 });
 
-function sha256Hash(input) {
-  return new Promise((resolve) => {
-    const hash = crypto.createHash('sha256');
-    hash.update(input);
-    resolve(hash.digest('hex'));
+// Scoped CORS (never wildcard * on authenticated routes)
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  if (origin) {
+    let allow = false;
+    if (config.corsOrigin && config.corsOrigin !== '*') {
+      const allowedList = config.corsOrigin.split(',').map((s) => s.trim());
+      allow = allowedList.includes(origin);
+    } else if (host) {
+      try {
+        allow = new URL(origin).host === host;
+      } catch {
+        allow = false;
+      }
+    }
+    if (allow) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    }
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  next();
+});
+
+// Initialize D1-compatible local SQLite database
+const dbPromise = getLocalDatabase(process.env.SQLITE_DB_PATH);
+
+// Helper: convert Express req -> standard Fetch Request for unified router
+async function expressToFetchRequest(req) {
+  const protocol = req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${config.port}`;
+  const fullUrl = `${protocol}://${host}${req.originalUrl}`;
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (v === undefined) continue;
+    if (Array.isArray(v)) {
+      v.forEach((item) => headers.append(k, item));
+    } else {
+      headers.set(k, String(v));
+    }
+  }
+
+  let body;
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    body = Buffer.concat(chunks);
+  }
+
+  return new Request(fullUrl, {
+    method: req.method,
+    headers,
+    body: body && body.length > 0 ? body : undefined,
   });
 }
 
-async function renderPage(filePath, password) {
-  let content = fs.readFileSync(filePath, 'utf8');
-  if (password !== '') {
-    const sha256 = await sha256Hash(password);
-    content = content.replace('{{PASSWORD}}', sha256);
-  } else {
-    content = content.replace('{{PASSWORD}}', '');
+// Unified /api/* router (shares 100% logic with Cloudflare Pages Functions)
+app.all(/^\/api\/.*/, async (req, res) => {
+  try {
+    const db = await dbPromise;
+    const fetchReq = await expressToFetchRequest(req);
+    const clientIp = req.ip || req.socket?.remoteAddress || '';
+    const userAgent = req.headers['user-agent'] || '';
+
+    const response = await handleApiRoute(fetchReq, {
+      db,
+      kv: null,
+      env: process.env,
+      clientIp,
+      userAgent,
+      storageMeta: {
+        engine: 'SQLite (Cloudflare D1 兼容引擎)',
+        kvCacheEnabled: false,
+        description:
+          '本地运行于 Node SQLite D1 兼容层（data/libretv.db）；部署至 Cloudflare Pages 时自动切换为 Cloudflare D1 SQLite + 可选 Workers KV 缓存',
+      },
+    });
+
+    res.status(response.status);
+    response.headers.forEach((value, key) => {
+      if (key.toLowerCase() === 'set-cookie') {
+        res.append('Set-Cookie', value);
+      } else {
+        res.setHeader(key, value);
+      }
+    });
+
+    const buf = Buffer.from(await response.arrayBuffer());
+    res.send(buf);
+  } catch (error) {
+    console.error('API 路由处理失败:', error);
+    res.status(500).json({ ok: false, error: '服务器内部错误' });
   }
+});
+
+function getAssetVersionTag(relativeAssetPath) {
+  try {
+    const cleanRel = relativeAssetPath.split('?')[0].replace(/^\/+/, '');
+    const fullPath = path.join(__dirname, cleanRel);
+    const stat = fs.statSync(fullPath);
+    return String(Math.floor(stat.mtimeMs));
+  } catch {
+    return '1';
+  }
+}
+
+function renderStaticHtml(filePath) {
+  let content = fs.readFileSync(filePath, 'utf8');
+  content = content.replace('{{PASSWORD}}', '');
+  // 自动为本地 js/、css/ 与 libs/ 资源追加基于文件修改时间的版本参数，彻底避免浏览器读取旧缓存
+  content = content.replace(
+    /(\b(?:src|href)=["'])(\/?(?:js|css|libs)\/[^"'?#]+)(?:\?[^"']*)?(["'])/gi,
+    (_match, prefix, assetPath, suffix) => {
+      const ver = getAssetVersionTag(assetPath);
+      return `${prefix}${assetPath}?v=${ver}${suffix}`;
+    }
+  );
   return content;
 }
 
-app.get(['/', '/index.html', '/player.html'], async (req, res) => {
+app.get(['/', '/index.html', '/player.html', '/admin', '/admin.html', '/watch.html'], (req, res) => {
   try {
-    let filePath;
-    switch (req.path) {
-      case '/player.html':
-        filePath = path.join(__dirname, 'player.html');
-        break;
-      default: // '/' 和 '/index.html'
-        filePath = path.join(__dirname, 'index.html');
-        break;
-    }
-    
-    const content = await renderPage(filePath, config.password);
+    let fileName = 'index.html';
+    if (req.path === '/player.html') fileName = 'player.html';
+    else if (req.path === '/admin' || req.path === '/admin.html') fileName = 'admin.html';
+    else if (req.path === '/watch.html') fileName = 'watch.html';
+
+    const filePath = path.join(__dirname, fileName);
+    const content = renderStaticHtml(filePath);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
     res.send(content);
   } catch (error) {
     console.error('页面渲染错误:', error);
@@ -83,112 +245,77 @@ app.get(['/', '/index.html', '/player.html'], async (req, res) => {
   }
 });
 
-app.get('/s=:keyword', async (req, res) => {
+app.get('/s=:keyword', (req, res) => {
   try {
     const filePath = path.join(__dirname, 'index.html');
-    const content = await renderPage(filePath, config.password);
-    res.send(content);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(renderStaticHtml(filePath));
   } catch (error) {
     console.error('搜索页面渲染错误:', error);
     res.status(500).send('读取静态页面失败');
   }
 });
 
-function isValidUrl(urlString) {
-  try {
-    const parsed = new URL(urlString);
-    const allowedProtocols = ['http:', 'https:'];
-    
-    // 从环境变量获取阻止的主机名列表
-    const blockedHostnames = (process.env.BLOCKED_HOSTS || 'localhost,127.0.0.1,0.0.0.0,::1').split(',');
-    
-    // 从环境变量获取阻止的 IP 前缀
-    const blockedPrefixes = (process.env.BLOCKED_IP_PREFIXES || '192.168.,10.,172.').split(',');
-    
-    if (!allowedProtocols.includes(parsed.protocol)) return false;
-    if (blockedHostnames.includes(parsed.hostname)) return false;
-    
-    for (const prefix of blockedPrefixes) {
-      if (parsed.hostname.startsWith(prefix)) return false;
-    }
-    
-    return true;
-  } catch {
-    return false;
+async function validateProxyAuth(req) {
+  // 1. Validate authenticated session cookie / Bearer token against SQLite/D1
+  const db = await dbPromise;
+  const { token } = extractSessionToken(req.headers);
+  if (token) {
+    const user = await getSessionUser(db, token);
+    if (user) return { ok: true, user };
   }
-}
 
-// 验证代理请求的鉴权
-function validateProxyAuth(req) {
+  // 2. Optional legacy PASSWORD fallback if explicitly configured in env
   const authHash = req.query.auth;
   const timestamp = req.query.t;
-  
-  // 获取服务器端密码哈希
-  const serverPassword = config.password;
-  if (!serverPassword) {
-    console.error('服务器未设置 PASSWORD 环境变量，代理访问被拒绝');
-    return false;
-  }
-  
-  // 使用 crypto 模块计算 SHA-256 哈希
-  const serverPasswordHash = crypto.createHash('sha256').update(serverPassword).digest('hex');
-  
-  if (!authHash || authHash !== serverPasswordHash) {
-    console.warn('代理请求鉴权失败：密码哈希不匹配');
-    console.warn(`期望: ${serverPasswordHash}, 收到: ${authHash}`);
-    return false;
-  }
-  
-  // 验证时间戳（10分钟有效期）
-  if (timestamp) {
-    const now = Date.now();
-    const maxAge = 10 * 60 * 1000; // 10分钟
-    if (now - parseInt(timestamp) > maxAge) {
-      console.warn('代理请求鉴权失败：时间戳过期');
-      return false;
+  if (config.password && authHash) {
+    const serverPasswordHash = crypto.createHash('sha256').update(config.password).digest('hex');
+    if (authHash === serverPasswordHash) {
+      if (!timestamp || Date.now() - parseInt(String(timestamp), 10) <= 10 * 60 * 1000) {
+        return { ok: true, user: null };
+      }
     }
   }
-  
-  return true;
+
+  return { ok: false, user: null };
 }
 
 app.get('/proxy/:encodedUrl', async (req, res) => {
-  // 将targetUrl声明移到try块外面，确保在catch块中可以访问
   let targetUrl;
   try {
-    // 验证鉴权
-    if (!validateProxyAuth(req)) {
+    const authResult = await validateProxyAuth(req);
+    if (!authResult.ok) {
       return res.status(401).json({
         success: false,
-        error: '代理访问未授权：请检查密码配置或鉴权参数'
+        error: '代理访问未授权：请先登录账号',
       });
     }
 
-    const encodedUrl = req.params.encodedUrl;
-    targetUrl = decodeURIComponent(encodedUrl);
+    targetUrl = decodeURIComponent(req.params.encodedUrl);
 
-    // 安全验证
-    if (!isValidUrl(targetUrl)) {
-      return res.status(400).send('无效的 URL');
+    const blockedHosts = (process.env.BLOCKED_HOSTS || '').split(',').filter(Boolean);
+    const blockedPrefixes = (process.env.BLOCKED_IP_PREFIXES || '').split(',').filter(Boolean);
+    if (!isSafeExternalUrl(targetUrl, blockedHosts, blockedPrefixes)) {
+      return res.status(400).send('无效或不安全的 URL');
     }
 
     log(`代理请求: ${targetUrl}`);
 
-    // 添加请求超时和重试逻辑
     const maxRetries = config.maxRetries;
     let retries = 0;
-    
+
     const makeRequest = async () => {
       try {
-        return await axios({
-          method: 'get',
-          url: targetUrl,
-          responseType: 'stream',
-          timeout: config.timeout,
+        const resUpstream = await fetch(targetUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: AbortSignal.timeout(config.timeout),
           headers: {
-            'User-Agent': config.userAgent
-          }
+            'User-Agent': config.userAgent,
+          },
         });
+        return resUpstream;
       } catch (error) {
         if (retries < maxRetries) {
           retries++;
@@ -201,33 +328,72 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
 
     const response = await makeRequest();
 
-    // 转发响应头（过滤敏感头）
-    const headers = { ...response.headers };
-    const sensitiveHeaders = (
-      process.env.FILTERED_HEADERS || 
+    const configuredFilteredHeaders = (
+      process.env.FILTERED_HEADERS ||
       'content-security-policy,cookie,set-cookie,x-frame-options,access-control-allow-origin'
-    ).split(',');
-    
-    sensitiveHeaders.forEach(header => delete headers[header]);
-    res.set(headers);
+    )
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    // Node native fetch 自动解压响应流，必须始终剥离编码与分块头，防止浏览器触发 ERR_CONTENT_DECODING_FAILED
+    const sensitiveHeaders = new Set([
+      ...configuredFilteredHeaders,
+      'content-encoding',
+      'content-length',
+      'transfer-encoding',
+      'connection',
+      'keep-alive',
+    ]);
 
-    // 管道传输响应流
-    response.data.pipe(res);
-  } catch (error) {
-    // 在错误消息中包含目标URL
-    console.error('代理请求错误:', error.message, '| 目标URL:', targetUrl);
-    if (error.response) {
-      res.status(error.response.status || 500);
-      error.response.data.pipe(res);
+    res.status(response.status);
+    response.headers.forEach((value, key) => {
+      if (!sensitiveHeaders.has(key.toLowerCase())) {
+        res.setHeader(key, value);
+      }
+    });
+
+    if (response.body) {
+      const nodeStream = Readable.fromWeb(response.body);
+      nodeStream.on('error', (err) => {
+        log('代理流读取异常:', err.message);
+        if (!res.headersSent) res.status(502).end('上游响应流中断');
+        else res.end();
+      });
+      nodeStream.pipe(res);
     } else {
-      res.status(500).send(`请求失败: ${error.message}`);
+      res.end();
+    }
+  } catch (error) {
+    console.error('代理请求错误:', error.message, '| 目标URL:', targetUrl);
+    if (!res.headersSent) {
+      res.status(502).send(`请求失败: ${error.message}`);
     }
   }
 });
 
-app.use(express.static(path.join(__dirname), {
-  maxAge: config.cacheMaxAge
-}));
+// Block direct static access to sensitive directories
+app.use(['/data', '/migrations', '/lib', '/.env', '/wrangler.toml'], (req, res) => {
+  res.status(404).send('页面未找到');
+});
+
+app.use(
+  express.static(path.join(__dirname), {
+    maxAge: config.cacheMaxAge,
+    dotfiles: 'deny',
+    setHeaders(res, filePath) {
+      const rel = path.relative(__dirname, filePath).replace(/\\/g, '/');
+      if (
+        rel.startsWith('js/') ||
+        rel.startsWith('css/') ||
+        rel.endsWith('.html') ||
+        rel === 'service-worker.js' ||
+        rel === 'manifest.json'
+      ) {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      }
+    },
+  })
+);
 
 app.use((err, req, res, next) => {
   console.error('服务器错误:', err);
@@ -238,16 +404,31 @@ app.use((req, res) => {
   res.status(404).send('页面未找到');
 });
 
-// 启动服务器
-app.listen(config.port, () => {
-  console.log(`服务器运行在 http://localhost:${config.port}`);
-  if (config.password !== '') {
-    console.log('用户登录密码已设置');
-  } else {
-    console.log('警告: 未设置 PASSWORD 环境变量，用户将被要求设置密码');
-  }
-  if (config.debug) {
-    console.log('调试模式已启用');
-    console.log('配置:', { ...config, password: config.password ? '******' : '' });
-  }
+app.listen(config.port, '0.0.0.0', () => {
+  console.log(`LibreTV 服务器运行在 http://localhost:${config.port}`);
+  console.log(`管理后台地址: http://localhost:${config.port}/admin.html`);
+
+  // Background automatic source health-check loop (respects configured interval, failure threshold >=3 -> disable 1 day)
+  const triggerScheduledSweep = async () => {
+    try {
+      const db = await dbPromise;
+      const res = await runSourceHealthCheckSweep(db, null, { force: false });
+      if (res && !res.skipped) {
+        console.log(
+          `[HealthCheck] 巡检完成: 共 ${res.checked} 个，正常 ${res.passed}，失败 ${res.failed}，自动禁用 ${res.autoDisabled}，自动恢复 ${res.recovered}`
+        );
+      }
+    } catch (err) {
+      if (config.debug) {
+        console.error('[HealthCheck] 后台巡检异常:', err);
+      }
+    }
+  };
+
+  // Run initial check 20s after boot if interval elapsed, then check every 60s
+  const bootTimer = setTimeout(triggerScheduledSweep, 20 * 1000);
+  if (typeof bootTimer.unref === 'function') bootTimer.unref();
+
+  const pollTimer = setInterval(triggerScheduledSweep, 60 * 1000);
+  if (typeof pollTimer.unref === 'function') pollTimer.unref();
 });

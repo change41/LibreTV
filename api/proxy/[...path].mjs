@@ -1,6 +1,5 @@
 // /api/proxy/[...path].mjs - Vercel Serverless Function (ES Module)
 
-import fetch from 'node-fetch';
 import { URL } from 'url'; // 使用 Node.js 内置 URL 处理
 import crypto from 'crypto'; // 导入 crypto 模块用于密码哈希
 

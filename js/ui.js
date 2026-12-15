@@ -1,26 +1,8 @@
 // UI相关函数
 function toggleSettings(e) {
-    // 强化的密码保护校验 - 防止绕过
-    try {
-        if (window.ensurePasswordProtection) {
-            window.ensurePasswordProtection();
-        } else {
-            // 兼容性检查
-            if (window.isPasswordProtected && window.isPasswordVerified) {
-                if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-                    showPasswordModal && showPasswordModal();
-                    return;
-                }
-            }
-        }
-    } catch (error) {
-        console.warn('Password protection check failed:', error.message);
-        return;
+    if (typeof window.toggleUserPrefsPanel === 'function') {
+        window.toggleUserPrefsPanel(e);
     }
-    // 阻止事件冒泡，防止触发document的点击事件
-    e && e.stopPropagation();
-    const panel = document.getElementById('settingsPanel');
-    panel.classList.toggle('show');
 }
 
 // 改进的Toast显示函数 - 支持队列显示多个Toast
@@ -140,83 +122,33 @@ function closeModal() {
     document.getElementById('modalContent').innerHTML = '';
 }
 
-// 获取搜索历史的增强版本 - 支持新旧格式
+// 获取搜索历史（优先使用后端 7 天保留窗口内的用户搜索记录）
 function getSearchHistory() {
-    try {
-        const data = localStorage.getItem(SEARCH_HISTORY_KEY);
-        if (!data) return [];
-
-        const parsed = JSON.parse(data);
-
-        // 检查是否是数组
-        if (!Array.isArray(parsed)) return [];
-
-        // 支持旧格式（字符串数组）和新格式（对象数组）
-        return parsed.map(item => {
-            if (typeof item === 'string') {
-                return { text: item, timestamp: 0 };
-            }
-            return item;
-        }).filter(item => item && item.text);
-    } catch (e) {
-        console.error('获取搜索历史出错:', e);
-        return [];
+    if (window.LibreAuth && window.LibreAuth.isAuthenticated()) {
+        if (!window.LibreAuth.getSetting('allowSearchHistory', true)) {
+            return [];
+        }
+        return window.LibreAuth.getRecentSearches();
     }
+    return [];
 }
 
-// 保存搜索历史的增强版本 - 添加时间戳和最大数量限制，现在缓存2个月
+// 保存搜索历史（后端通过 LibreAuth.logSearch 持久化 7 天）
 function saveSearchHistory(query) {
     if (!query || !query.trim()) return;
-
-    // 清理输入，防止XSS
-    query = query.trim().substring(0, 50).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-    let history = getSearchHistory();
-
-    // 获取当前时间
-    const now = Date.now();
-
-    // 过滤掉超过2个月的记录（约60天，60*24*60*60*1000 = 5184000000毫秒）
-    history = history.filter(item =>
-        typeof item === 'object' && item.timestamp && (now - item.timestamp < 5184000000)
-    );
-
-    // 删除已存在的相同项
-    history = history.filter(item =>
-        typeof item === 'object' ? item.text !== query : item !== query
-    );
-
-    // 新项添加到开头，包含时间戳
-    history.unshift({
-        text: query,
-        timestamp: now
-    });
-
-    // 限制历史记录数量
-    if (history.length > MAX_HISTORY_ITEMS) {
-        history = history.slice(0, MAX_HISTORY_ITEMS);
-    }
-
-    try {
-        localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(history));
-    } catch (e) {
-        console.error('保存搜索历史失败:', e);
-        // 如果存储失败（可能是localStorage已满），尝试清理旧数据
-        try {
-            localStorage.removeItem(SEARCH_HISTORY_KEY);
-            localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(history.slice(0, 3)));
-        } catch (e2) {
-            console.error('再次保存搜索历史失败:', e2);
-        }
-    }
-
     renderSearchHistory();
 }
 
-// 渲染最近搜索历史的增强版本
+// 渲染最近搜索历史
 function renderSearchHistory() {
     const historyContainer = document.getElementById('recentSearches');
     if (!historyContainer) return;
+
+    if (window.LibreAuth && !window.LibreAuth.getSetting('allowSearchHistory', true)) {
+        historyContainer.innerHTML = '';
+        historyContainer.classList.add('hidden');
+        return;
+    }
 
     const history = getSearchHistory();
 
@@ -224,6 +156,7 @@ function renderSearchHistory() {
         historyContainer.innerHTML = '';
         return;
     }
+    historyContainer.classList.remove('hidden');
 
     // 创建一个包含标题和清除按钮的行
     historyContainer.innerHTML = `
@@ -272,23 +205,19 @@ function renderSearchHistory() {
 }
 
 // 删除单条搜索历史记录
-function deleteSingleSearchHistory(query) {
-    // 当url中包含删除的关键词时，页面刷新后会自动加入历史记录，导致误认为删除功能有bug。此问题无需修复，功能无实际影响。
+async function deleteSingleSearchHistory(query) {
     try {
-        let history = getSearchHistory();
-        // 过滤掉要删除的记录
-        history = history.filter(item => item.text !== query);
-        console.log('更新后的搜索历史:', history);
-        localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(history));
+        if (window.LibreAuth && typeof window.LibreAuth.clearServerSearchHistory === 'function') {
+            await window.LibreAuth.clearServerSearchHistory(query);
+        }
     } catch (e) {
         console.error('删除单条搜索历史失败:', e);
         showToast('删除单条搜索历史失败', 'error');
     }
 }
 
-// 增加清除搜索历史功能
-function clearSearchHistory() {
-    // 密码保护校验
+// 清除搜索历史功能
+async function clearSearchHistory() {
     if (window.isPasswordProtected && window.isPasswordVerified) {
         if (window.isPasswordProtected() && !window.isPasswordVerified()) {
             showPasswordModal && showPasswordModal();
@@ -296,23 +225,28 @@ function clearSearchHistory() {
         }
     }
     try {
-        localStorage.removeItem(SEARCH_HISTORY_KEY);
+        if (window.LibreAuth && typeof window.LibreAuth.clearServerSearchHistory === 'function') {
+            await window.LibreAuth.clearServerSearchHistory();
+        }
         renderSearchHistory();
         showToast('搜索历史已清除', 'success');
     } catch (e) {
         console.error('清除搜索历史失败:', e);
-        showToast('清除搜索历史失败:', 'error');
+        showToast('清除搜索历史失败', 'error');
     }
 }
 
 // 历史面板相关函数
 function toggleHistory(e) {
-    // 密码保护校验
     if (window.isPasswordProtected && window.isPasswordVerified) {
         if (window.isPasswordProtected() && !window.isPasswordVerified()) {
             showPasswordModal && showPasswordModal();
             return;
         }
+    }
+    if (window.LibreAuth && !window.LibreAuth.getSetting('allowViewingHistory', true)) {
+        showToast('管理员已关闭您的观看历史功能', 'warning');
+        return;
     }
     if (e) e.stopPropagation();
 
@@ -320,15 +254,13 @@ function toggleHistory(e) {
     if (panel) {
         panel.classList.toggle('show');
 
-        // 如果打开了历史记录面板，则加载历史数据
         if (panel.classList.contains('show')) {
             loadViewingHistory();
         }
 
-        // 如果设置面板是打开的，则关闭它
-        const settingsPanel = document.getElementById('settingsPanel');
-        if (settingsPanel && settingsPanel.classList.contains('show')) {
-            settingsPanel.classList.remove('show');
+        const prefsPanel = document.getElementById('userPrefsPanel');
+        if (prefsPanel && prefsPanel.classList.contains('show')) {
+            prefsPanel.classList.remove('show');
         }
     }
 }
@@ -818,7 +750,7 @@ function clearLocalStorage() {
     // 创建模态框元素
     modal = document.createElement('div');
     modal.id = 'messageBoxModal';
-    modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-40';
+    modal.className = 'fixed inset-0 bg-black/75 flex items-center justify-center z-40';
 
     modal.innerHTML = `
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
@@ -907,7 +839,7 @@ function showImportBox(fun) {
     // 创建模态框元素
     modal = document.createElement('div');
     modal.id = 'showImportBoxModal';
-    modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-40';
+    modal.className = 'fixed inset-0 bg-black/75 flex items-center justify-center z-40';
 
     modal.innerHTML = `
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">

@@ -1,0 +1,29 @@
+# 示例配置文件：
+# - 推荐使用 Cloudflare Pages 网页后台直接配置「绑定（Bindings）」与「环境变量」，无需创建 wrangler.toml。
+# - 如需使用 wrangler CLI 本地部署，可复制本文件为 wrangler.toml 并填入真实的 D1 / KV ID（wrangler.toml 已加入 .gitignore，不会被误提交）。
+
+name = "libretv"
+compatibility_date = "2025-01-01"
+pages_build_output_dir = "."
+
+# Cloudflare D1 SQLite 数据库绑定（必选，变量名固定为 DB）
+#   npx wrangler d1 create libretv-db
+#   npx wrangler d1 execute libretv-db --remote --file=./migrations/0001_init.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "libretv-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Cloudflare Workers KV 绑定（可选加速缓存，变量名固定为 LIBRETV_PROXY_KV）
+#   npx wrangler kv namespace create LIBRETV_PROXY_KV
+[[kv_namespaces]]
+binding = "LIBRETV_PROXY_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+WATCH_HISTORY_RETENTION_DAYS = "30"
+SEARCH_LOG_RETENTION_DAYS = "7"
+CACHE_TTL = "86400"
+MAX_RECURSION = "5"
+DEBUG = "false"

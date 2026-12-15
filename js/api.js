@@ -578,12 +578,15 @@ async function handleMultipleCustomSearch(searchQuery, customApiUrls) {
     const originalFetch = window.fetch;
     
     window.fetch = async function(input, init) {
-        const requestUrl = typeof input === 'string' ? new URL(input, window.location.origin) : input.url;
+        const requestUrl = typeof input === 'string' ? new URL(input, window.location.origin) : new URL(input.url, window.location.origin);
         
-        if (requestUrl.pathname.startsWith('/api/')) {
+        if (requestUrl.pathname === '/api/search' || requestUrl.pathname === '/api/detail') {
             if (window.isPasswordProtected && window.isPasswordVerified) {
                 if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-                    return;
+                    return new Response(JSON.stringify({ code: 401, msg: '请先登录' }), {
+                        status: 401,
+                        headers: { 'Content-Type': 'application/json' }
+                    });
                 }
             }
             try {
