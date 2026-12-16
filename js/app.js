@@ -771,12 +771,32 @@ function renderSearchResults() {
     const searchResultsCount = document.getElementById('searchResultsCount');
     if (!resultsDiv) return;
 
-    // 1. 自动过滤掉已被管理员或用户停用的数据源结果
+    // 1. 自动过滤掉已被管理员/用户停用或被黄色内容过滤屏蔽的数据源与敏感分类结果
     const enabledSet = new Set(selectedAPIs);
     const hasAuthoritativeSources = Boolean(window.LibreAuth && window.LibreAuth.isAuthenticated());
-    const eligibleResults = (selectedAPIs.length > 0 || hasAuthoritativeSources)
-        ? currentSearchRawResults.filter(item => !item.source_code || enabledSet.has(item.source_code))
-        : [...currentSearchRawResults];
+    const yellowFilterEnabled = window.LibreAuth
+        ? window.LibreAuth.getSetting('yellowFilterEnabled', true)
+        : localStorage.getItem('yellowFilterEnabled') === 'true';
+    const bannedYellowTypes = yellowFilterEnabled
+        ? ['伦理片', '福利', '里番动漫', '门事件', '萝莉少女', '制服诱惑', '国产传媒', 'cosplay', '黑丝诱惑', '无码', '日本无码', '有码', '日本有码', 'SWAG', '网红主播', '色情片', '同性片', '福利视频', '福利片']
+        : [];
+    const eligibleResults = currentSearchRawResults.filter((item) => {
+        const code = item.source_code || '';
+        if ((selectedAPIs.length > 0 || hasAuthoritativeSources) && code && !enabledSet.has(code)) {
+            return false;
+        }
+        if (yellowFilterEnabled) {
+            const meta = code && window.LibreAuth?.getSourceMeta ? window.LibreAuth.getSourceMeta(code) : null;
+            if (meta?.is_adult || (code && window.API_SITES?.[code]?.adult)) {
+                return false;
+            }
+            const typeName = item.type_name || '';
+            if (bannedYellowTypes.some((kw) => typeName.includes(kw))) {
+                return false;
+            }
+        }
+        return true;
+    });
 
     // 2. 统计各数据源的结果数量，生成数据源分类过滤栏
     const sourceGroupsMap = new Map();

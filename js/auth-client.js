@@ -223,12 +223,34 @@
     state.sourceMetaMap = map;
   }
 
+  function getVisibleAllowedSources() {
+    const list = Array.isArray(state.allowedSources) ? state.allowedSources : [];
+    if (state.effectiveSettings && state.effectiveSettings.yellowFilterEnabled) {
+      return list.filter((src) => !src.is_adult);
+    }
+    return list;
+  }
+
+  function getEffectiveActiveSourceCodes() {
+    const visibleSources = getVisibleAllowedSources();
+    const visibleSet = new Set(visibleSources.map((s) => s.code));
+    const filtered = (Array.isArray(state.activeSourceCodes) ? state.activeSourceCodes : []).filter((code) =>
+      visibleSet.has(code)
+    );
+    if (filtered.length > 0) return filtered;
+    return visibleSources.map((s) => s.code);
+  }
+
   function syncRuntimeGlobalsAndStorage() {
+    const visibleSources = getVisibleAllowedSources();
+    const effectiveActiveCodes = getEffectiveActiveSourceCodes();
+    state.activeSourceCodes = effectiveActiveCodes;
+
     if (typeof window.API_SITES === 'object' && window.API_SITES !== null) {
       for (const k of Object.keys(window.API_SITES)) {
         delete window.API_SITES[k];
       }
-      for (const src of state.allowedSources) {
+      for (const src of visibleSources) {
         window.API_SITES[src.code] = {
           api: src.api_url,
           name: src.name,
@@ -242,16 +264,16 @@
     }
 
     if (typeof window.setSelectedAPIsFromServer === 'function') {
-      window.setSelectedAPIsFromServer(state.activeSourceCodes);
+      window.setSelectedAPIsFromServer(effectiveActiveCodes);
     } else {
-      window._serverSelectedAPIs = [...state.activeSourceCodes];
+      window._serverSelectedAPIs = [...effectiveActiveCodes];
     }
 
     try {
       localStorage.setItem('yellowFilterEnabled', String(Boolean(state.effectiveSettings.yellowFilterEnabled)));
       localStorage.setItem('adFilteringEnabled', String(Boolean(state.effectiveSettings.adFilterEnabled)));
       localStorage.setItem('doubanEnabled', String(Boolean(state.effectiveSettings.doubanEnabled)));
-      localStorage.setItem('selectedAPIs', JSON.stringify(state.activeSourceCodes));
+      localStorage.setItem('selectedAPIs', JSON.stringify(effectiveActiveCodes));
     } catch {
       // Ignore storage quota errors
     }
@@ -375,7 +397,7 @@
     if (fullRenderPrefs) {
       renderUserPrefsPanel();
     } else {
-      updatePrefsSourceSummaryOnly();
+      renderDelegatedSourcePicker();
     }
 
     if (typeof window.updateDoubanVisibility === 'function') {
@@ -462,25 +484,62 @@
     }
   }
 
-  function updatePrefsSourceSummaryOnly() {
-    const sourceSummaryEl = document.getElementById('prefsSourceSummary');
-    if (!sourceSummaryEl) return;
-    const activeSet = new Set(state.activeSourceCodes);
-    const activeSources = state.allowedSources.filter((src) => activeSet.has(src.code));
-    if (activeSources.length === 0) {
-      sourceSummaryEl.innerHTML = '<div class="text-xs text-slate-500">已启用数据源：暂无</div>';
-    } else {
-      sourceSummaryEl.innerHTML = `
-        <div class="text-xs font-medium text-slate-400 mb-1.5">已启用数据源（${activeSources.length}）</div>
-        <div class="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-          ${activeSources
-            .map(
-              (src) =>
-                `<span class="inline-block px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700/70 text-[11px] text-slate-200">${escapeHtml(src.name)}</span>`
-            )
-            .join('')}
-        </div>`;
+  function renderDelegatedSourcePicker() {
+    const sourcePickerWrap = document.getElementById('delegatedSourcePickerWrap');
+    const sourcePickerTitle = document.getElementById('delegatedSourcePickerTitle');
+    const sourcePickerHint = document.getElementById('delegatedSourcePickerHint');
+    const sourcePickerList = document.getElementById('delegatedSourcePickerList');
+    if (!sourcePickerWrap || !sourcePickerList) return;
+
+    const visibleSources = getVisibleAllowedSources();
+    const activeSet = new Set(getEffectiveActiveSourceCodes());
+    const canPickSources = Boolean(
+      state.delegatedSwitches.allowSourceSelection && state.effectiveSettings.allowSourceSelection
+    );
+
+    sourcePickerWrap.classList.remove('hidden');
+
+    if (sourcePickerTitle) {
+      const selectedCount = visibleSources.filter((src) => activeSet.has(src.code)).length;
+      sourcePickerTitle.textContent =
+        visibleSources.length > 0
+          ? `已授权数据源自选（${selectedCount}/${visibleSources.length}）`
+          : '已授权数据源自选';
     }
+
+    if (sourcePickerHint) {
+      sourcePickerHint.textContent = canPickSources ? '' : '管理员锁定';
+    }
+
+    if (visibleSources.length === 0) {
+      sourcePickerList.innerHTML = '<div class="text-xs text-slate-500 py-1">暂无可用数据源</div>';
+      return;
+    }
+
+    sourcePickerList.innerHTML = visibleSources
+      .map((src) => {
+        const isChecked = activeSet.has(src.code);
+        const adultMark = src.is_adult
+          ? '<span class="text-[10px] px-1 py-0.2 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 shrink-0">成人</span>'
+          : '';
+        return `
+          <label class="flex items-center gap-2 text-xs ${canPickSources ? 'text-slate-300 cursor-pointer hover:text-slate-100' : 'text-slate-400 cursor-not-allowed opacity-80'} py-1">
+            <input type="checkbox" data-delegated-source="${escapeHtml(src.code)}" ${isChecked ? 'checked' : ''} ${canPickSources ? '' : 'disabled'}>
+            <span class="truncate flex-1 min-w-0">${escapeHtml(src.name)}</span>
+            ${adultMark}
+          </label>`;
+      })
+      .join('');
+  }
+
+  function renderSwitchInfoTipHtml(label, description) {
+    if (!description) return '';
+    return `
+      <button type="button"
+        data-pref-tip-btn
+        class="w-4 h-4 rounded-full border border-slate-600/90 text-[10px] font-bold leading-none text-slate-400 hover:text-sky-300 hover:border-sky-400/70 focus:outline-none focus:border-sky-400 flex items-center justify-center shrink-0 transition-colors"
+        aria-label="${escapeHtml(label)}说明"
+        aria-expanded="false">!</button>`;
   }
 
   function renderUserPrefsPanel() {
@@ -500,12 +559,7 @@
     const delegatedList = document.getElementById('delegatedSwitchesList');
     const lockedSection = document.getElementById('lockedSwitchesSection');
     const lockedList = document.getElementById('lockedSwitchesList');
-    const sourcePickerWrap = document.getElementById('delegatedSourcePickerWrap');
-    const sourcePickerList = document.getElementById('delegatedSourcePickerList');
 
-    updatePrefsSourceSummaryOnly();
-
-    const activeSet = new Set(state.activeSourceCodes);
     const delegatedEntries = [];
     const lockedEntries = [];
 
@@ -529,56 +583,45 @@
         delegatedList.innerHTML = delegatedEntries
           .map(([key, meta]) => {
             const isChecked = Boolean(state.effectiveSettings[key]);
+            const desc = meta.description ? escapeHtml(meta.description) : '';
             return `
-              <div class="flex items-center justify-between gap-3 py-2.5 border-b border-slate-800/80 last:border-b-0">
-                <div class="min-w-0">
-                  <div class="text-sm font-medium text-slate-200">${escapeHtml(meta.label)}</div>
-                  <div class="text-xs text-slate-500 mt-0.5">${escapeHtml(meta.description)}</div>
+              <div class="relative flex items-center justify-between gap-3 py-2.5 border-b border-slate-800/80 last:border-b-0" data-pref-tip-row>
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-sm font-medium text-slate-200 truncate">${escapeHtml(meta.label)}</span>
+                  ${renderSwitchInfoTipHtml(meta.label, meta.description)}
                 </div>
                 <label class="relative inline-flex items-center cursor-pointer shrink-0">
                   <input type="checkbox" class="sr-only peer" data-delegated-switch="${escapeHtml(key)}" ${isChecked ? 'checked' : ''} aria-label="切换${escapeHtml(meta.label)}">
                   <div class="w-10 h-5 bg-slate-700 rounded-full peer-checked:bg-blue-600 transition-colors"></div>
                   <div class="absolute left-0.5 top-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5"></div>
                 </label>
+                ${desc ? `<div role="tooltip" data-pref-tip-pop class="hidden absolute left-0 right-0 top-full mt-1 z-50 px-2.5 py-2 rounded-md bg-slate-950/95 border border-slate-700/90 text-[11px] leading-relaxed text-slate-200 shadow-xl">${desc}</div>` : ''}
               </div>`;
           })
           .join('');
       }
     }
 
-    const canPickSources = Boolean(
-      state.delegatedSwitches.allowSourceSelection && state.effectiveSettings.allowSourceSelection
-    );
-    if (sourcePickerWrap && sourcePickerList) {
-      sourcePickerWrap.classList.toggle('hidden', !canPickSources);
-      if (canPickSources) {
-        sourcePickerList.innerHTML = state.allowedSources
-          .map(
-            (src) => `
-            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer py-1">
-              <input type="checkbox" data-delegated-source="${escapeHtml(src.code)}" ${activeSet.has(src.code) ? 'checked' : ''}>
-              <span class="truncate">${escapeHtml(src.name)}</span>
-            </label>`
-          )
-          .join('');
-      }
-    }
+    renderDelegatedSourcePicker();
 
     if (lockedSection) {
-      const hasSectionAbove = hasDelegated || canPickSources;
-      lockedSection.classList.toggle('border-t', hasSectionAbove);
-      lockedSection.classList.toggle('pt-3', hasSectionAbove);
-      lockedSection.classList.toggle('border-slate-800', hasSectionAbove);
+      lockedSection.classList.toggle('hidden', lockedEntries.length === 0);
+      lockedSection.classList.add('border-t', 'pt-3', 'border-slate-800');
     }
 
     if (lockedList) {
       lockedList.innerHTML = lockedEntries
         .map(([key, meta]) => {
           const val = Boolean(state.effectiveSettings[key]);
+          const desc = meta.description ? escapeHtml(meta.description) : '';
           return `
-            <div class="flex items-center justify-between py-1.5 text-xs">
-              <span class="text-slate-400">${escapeHtml(meta.label)}</span>
-              <span class="${val ? 'text-emerald-400' : 'text-slate-500'}">${val ? '已开启' : '已关闭'} · 管理员锁定</span>
+            <div class="relative flex items-center justify-between gap-2 py-1.5 text-xs" data-pref-tip-row>
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-slate-400 truncate">${escapeHtml(meta.label)}</span>
+                ${renderSwitchInfoTipHtml(meta.label, meta.description)}
+              </div>
+              <span class="shrink-0 ${val ? 'text-emerald-400' : 'text-slate-500'}">${val ? '已开启' : '已关闭'} · 管理员锁定</span>
+              ${desc ? `<div role="tooltip" data-pref-tip-pop class="hidden absolute left-0 right-0 top-full mt-1 z-50 px-2.5 py-2 rounded-md bg-slate-950/95 border border-slate-700/90 text-[11px] leading-relaxed text-slate-200 shadow-xl">${desc}</div>` : ''}
             </div>`;
         })
         .join('');
@@ -590,6 +633,9 @@
    * then coalesce consecutive adjustments of the same category into a single async PUT.
    */
   function queueDelegatedPreferencePatch(patch, { rebuildSourcePicker = false } = {}) {
+    const prevYellowFilter = Boolean(state.effectiveSettings.yellowFilterEnabled);
+    const prevSourcesFingerprint = currentSourcesFingerprint;
+
     // 1. Immediate optimistic UI & local cache update
     for (const [k, v] of Object.entries(patch)) {
       if (k === 'selectedSourceCodes' && Array.isArray(v)) {
@@ -599,21 +645,40 @@
       }
     }
 
-    syncRuntimeGlobalsAndStorage();
-    saveAuthCache(buildAuthSnapshotPayload(), true);
-    updatePrefsSourceSummaryOnly();
+    // When toggling yellowFilterEnabled, immediately filter out or restore authorized adult sources
+    if ('yellowFilterEnabled' in patch) {
+      const nextYellow = Boolean(state.effectiveSettings.yellowFilterEnabled);
+      if (nextYellow) {
+        const nonAdultCodes = (state.allowedSources || []).filter((s) => !s.is_adult).map((s) => s.code);
+        const nonAdultSet = new Set(nonAdultCodes);
+        const kept = state.activeSourceCodes.filter((c) => nonAdultSet.has(c));
+        state.activeSourceCodes = kept.length > 0 ? kept : nonAdultCodes;
+      } else if (prevYellowFilter && !nextYellow) {
+        const adultCodes = (state.allowedSources || []).filter((s) => s.is_adult).map((s) => s.code);
+        const mergedSet = new Set([...state.activeSourceCodes, ...adultCodes]);
+        state.activeSourceCodes = (state.allowedSources || [])
+          .map((s) => s.code)
+          .filter((code) => mergedSet.has(code));
+        if (
+          adultCodes.length > 0 &&
+          state.delegatedSwitches.allowSourceSelection &&
+          state.effectiveSettings.allowSourceSelection &&
+          !('selectedSourceCodes' in patch)
+        ) {
+          patch = { ...patch, selectedSourceCodes: [...state.activeSourceCodes] };
+        }
+      }
+      rebuildSourcePicker = true;
+    }
 
-    if (rebuildSourcePicker) {
-      const sourcePickerWrap = document.getElementById('delegatedSourcePickerWrap');
-      const canPickSources = Boolean(
-        state.delegatedSwitches.allowSourceSelection && state.effectiveSettings.allowSourceSelection
-      );
-      if (sourcePickerWrap) {
-        sourcePickerWrap.classList.toggle('hidden', !canPickSources);
-      }
-      if (canPickSources) {
-        renderUserPrefsPanel();
-      }
+    syncRuntimeGlobalsAndStorage();
+    const snapshot = buildAuthSnapshotPayload();
+    currentConfigFingerprint = computeConfigFingerprint(snapshot);
+    currentSourcesFingerprint = computeSourcesFingerprint(snapshot);
+    saveAuthCache(snapshot, true);
+
+    if (rebuildSourcePicker || 'selectedSourceCodes' in patch) {
+      renderDelegatedSourcePicker();
     }
 
     if ('doubanEnabled' in patch && typeof window.updateDoubanVisibility === 'function') {
@@ -621,6 +686,22 @@
     }
     if ('allowDoubanTagManage' in patch && typeof window.renderDoubanTags === 'function') {
       window.renderDoubanTags();
+    }
+
+    const sourcesChanged =
+      'yellowFilterEnabled' in patch ||
+      'selectedSourceCodes' in patch ||
+      currentSourcesFingerprint !== prevSourcesFingerprint;
+    if (sourcesChanged) {
+      document.dispatchEvent(
+        new CustomEvent('libretvConfigUpdated', {
+          detail: {
+            state,
+            sourcesChanged: true,
+            reason: 'yellowFilterEnabled' in patch ? 'yellow_filter_toggle' : 'user_source_toggle',
+          },
+        })
+      );
     }
 
     // 2. Coalesce into pending batch queue
@@ -1254,13 +1335,76 @@
 
     const prefsPanel = document.getElementById('userPrefsPanel');
     if (prefsPanel) {
+      const closeAllPrefTips = (exceptRow = null) => {
+        prefsPanel.querySelectorAll('[data-pref-tip-row]').forEach((row) => {
+          if (row === exceptRow) return;
+          const pop = row.querySelector('[data-pref-tip-pop]');
+          const btn = row.querySelector('[data-pref-tip-btn]');
+          if (pop) {
+            delete pop.dataset.pinned;
+            if (!pop.dataset.hovered) pop.classList.add('hidden');
+          }
+          if (btn) btn.setAttribute('aria-expanded', 'false');
+        });
+      };
+
+      prefsPanel.addEventListener('click', (e) => {
+        const tipBtn = e.target.closest('[data-pref-tip-btn]');
+        if (tipBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          const row = tipBtn.closest('[data-pref-tip-row]');
+          const pop = row?.querySelector('[data-pref-tip-pop]');
+          if (!pop) return;
+          const willOpen = pop.dataset.pinned !== '1';
+          closeAllPrefTips(row);
+          if (willOpen) {
+            pop.dataset.pinned = '1';
+            pop.classList.remove('hidden');
+            tipBtn.setAttribute('aria-expanded', 'true');
+          } else {
+            delete pop.dataset.pinned;
+            pop.classList.add('hidden');
+            tipBtn.setAttribute('aria-expanded', 'false');
+          }
+          return;
+        }
+        if (!e.target.closest('[data-pref-tip-pop]')) {
+          closeAllPrefTips();
+        }
+      });
+
+      prefsPanel.addEventListener('mouseover', (e) => {
+        const tipBtn = e.target.closest('[data-pref-tip-btn]');
+        if (!tipBtn) return;
+        const row = tipBtn.closest('[data-pref-tip-row]');
+        const pop = row?.querySelector('[data-pref-tip-pop]');
+        if (pop) {
+          pop.dataset.hovered = '1';
+          pop.classList.remove('hidden');
+        }
+      });
+
+      prefsPanel.addEventListener('mouseout', (e) => {
+        const tipBtn = e.target.closest('[data-pref-tip-btn]');
+        if (!tipBtn) return;
+        const row = tipBtn.closest('[data-pref-tip-row]');
+        const pop = row?.querySelector('[data-pref-tip-pop]');
+        if (pop) {
+          delete pop.dataset.hovered;
+          if (pop.dataset.pinned !== '1') {
+            pop.classList.add('hidden');
+          }
+        }
+      });
+
       prefsPanel.addEventListener('change', (e) => {
         const switchInput = e.target.closest('[data-delegated-switch]');
         if (switchInput) {
           const key = switchInput.dataset.delegatedSwitch;
           queueDelegatedPreferencePatch(
             { [key]: switchInput.checked },
-            { rebuildSourcePicker: key === 'allowSourceSelection' }
+            { rebuildSourcePicker: key === 'allowSourceSelection' || key === 'yellowFilterEnabled' }
           );
           return;
         }
@@ -1282,6 +1426,9 @@
 
       document.addEventListener('click', (e) => {
         const menuBtn = document.getElementById('userMenuBtn');
+        if (!prefsPanel.contains(e.target)) {
+          closeAllPrefTips();
+        }
         if (
           prefsPanel.classList.contains('show') &&
           !prefsPanel.contains(e.target) &&
@@ -1332,7 +1479,7 @@
         : fallback,
     getRecentSearches: () => state.recentSearches || [],
     getSourceMeta: (code) => state.sourceMetaMap[code] || null,
-    getAllowedSources: () => state.allowedSources || [],
+    getAllowedSources: () => getVisibleAllowedSources(),
     updateCachedSourceSpeeds,
     syncEffectiveConfigInBackground,
     handleUnauthorized,
