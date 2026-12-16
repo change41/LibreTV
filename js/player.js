@@ -99,13 +99,9 @@ function tryInitializePlayerPage() {
     if (pageInitialized) return;
     if (document.readyState === 'loading') return;
     if (!isPasswordVerified()) {
-        const loadingEl = document.getElementById('player-loading');
-        if (loadingEl) loadingEl.style.display = 'none';
         return;
     }
     pageInitialized = true;
-    const loadingEl = document.getElementById('player-loading');
-    if (loadingEl) loadingEl.style.display = 'flex';
     initializePageContent();
 }
 
@@ -114,6 +110,17 @@ document.addEventListener('DOMContentLoaded', tryInitializePlayerPage);
 
 // 监听 auth-client 会话恢复完成事件（已登录用户打开播放页时触发）
 document.addEventListener('libretvConfigReady', tryInitializePlayerPage);
+
+// 监听后台数据源或权限热更新事件，自动刷新右侧可用资源列表
+document.addEventListener('libretvConfigUpdated', (e) => {
+    if (!pageInitialized) {
+        tryInitializePlayerPage();
+        return;
+    }
+    if (e?.detail?.sourcesChanged && typeof loadAvailableResourcesSidebar === 'function') {
+        loadAvailableResourcesSidebar();
+    }
+});
 
 // 监听登录弹窗验证成功事件
 document.addEventListener('passwordVerified', tryInitializePlayerPage);
@@ -418,15 +425,6 @@ function initPlayer(videoUrl) {
     const isDirectMp4 = /\.(mp4|webm|ogg|mov)(\?|$)/i.test(videoUrl);
     const playbackUrl = videoUrl;
 
-    const loadingEl = document.getElementById('player-loading');
-    if (loadingEl) {
-        loadingEl.style.display = 'flex';
-        loadingEl.innerHTML = `
-            <div class="loading-spinner"></div>
-            <div>正在加载视频...</div>
-        `;
-    }
-
     // 配置HLS.js选项
     const hlsConfig = {
         debug: false,
@@ -518,8 +516,8 @@ function initPlayer(videoUrl) {
                 // 监听视频播放事件
                 video.addEventListener('playing', function () {
                     playbackStarted = true;
-                    document.getElementById('player-loading').style.display = 'none';
-                    document.getElementById('error').style.display = 'none';
+                    const errEl = document.getElementById('error');
+                    if (errEl) errEl.style.display = 'none';
                 });
 
                 // 监听视频进度事件
@@ -613,15 +611,6 @@ function initPlayer(videoUrl) {
                     }
                 });
 
-                // 监听分段加载事件
-                hls.on(Hls.Events.FRAG_LOADED, function () {
-                    document.getElementById('player-loading').style.display = 'none';
-                });
-
-                // 监听级别加载事件
-                hls.on(Hls.Events.LEVEL_LOADED, function () {
-                    document.getElementById('player-loading').style.display = 'none';
-                });
             }
         }
     });
@@ -693,7 +682,6 @@ function initPlayer(videoUrl) {
     });
 
     art.on('video:loadedmetadata', function() {
-        document.getElementById('player-loading').style.display = 'none';
         videoHasEnded = false; // 视频加载时重置结束标志
         // 优先使用URL传递的position参数
         const urlParams = new URLSearchParams(window.location.search);
@@ -747,12 +735,6 @@ function initPlayer(videoUrl) {
             mediaError: art?.video?.error || null,
         });
 
-        // 隐藏所有加载指示器
-        const loadingElements = document.querySelectorAll('#player-loading, .player-loading-container');
-        loadingElements.forEach(el => {
-            if (el) el.style.display = 'none';
-        });
-
         showError('视频播放失败: ' + (error?.message || '请查看控制台日志'));
     });
 
@@ -788,23 +770,6 @@ function initPlayer(videoUrl) {
             });
         }
     });
-
-    // 10秒后如果仍在加载，但不立即显示错误
-    setTimeout(function () {
-        // 如果视频已经播放开始，则不显示错误
-        if (art && art.video && art.video.currentTime > 0) {
-            return;
-        }
-
-        const loadingElement = document.getElementById('player-loading');
-        if (loadingElement && loadingElement.style.display !== 'none') {
-            loadingElement.innerHTML = `
-                <div class="loading-spinner"></div>
-                <div>视频加载时间较长，请耐心等待...</div>
-                <div style="font-size: 12px; color: #aaa; margin-top: 10px;">如长时间无响应，请尝试其他视频源</div>
-            `;
-        }
-    }, 10000);
 }
 
 // 自定义M3U8 Loader用于过滤广告
@@ -858,8 +823,6 @@ function showError(message) {
     if (art && art.video && art.video.currentTime > 1) {
         return;
     }
-    const loadingEl = document.getElementById('player-loading');
-    if (loadingEl) loadingEl.style.display = 'none';
     const errorEl = document.getElementById('error');
     if (errorEl) errorEl.style.display = 'flex';
     const errorMsgEl = document.getElementById('error-message');
@@ -952,13 +915,8 @@ function playEpisode(index) {
     }
 
     // 首先隐藏之前可能显示的错误
-    document.getElementById('error').style.display = 'none';
-    // 显示加载指示器
-    document.getElementById('player-loading').style.display = 'flex';
-    document.getElementById('player-loading').innerHTML = `
-        <div class="loading-spinner"></div>
-        <div>正在加载视频...</div>
-    `;
+    const errEl = document.getElementById('error');
+    if (errEl) errEl.style.display = 'none';
 
     // 获取 sourceCode
     const urlParams2 = new URLSearchParams(window.location.search);

@@ -3,15 +3,65 @@ let selectedAPIs = Array.isArray(window._serverSelectedAPIs) ? [...window._serve
 let customAPIs = [];
 let currentSearchRawResults = [];
 let activeSearchSourceFilter = 'all';
+let lastSearchQuery = '';
+let lastSearchedSourceCodes = new Set();
 
 window.setSelectedAPIsFromServer = function (codes) {
     selectedAPIs = Array.isArray(codes) ? [...codes] : [];
     updateSelectedApiCount();
     const resultsArea = document.getElementById('resultsArea');
-    if (resultsArea && !resultsArea.classList.contains('hidden') && currentSearchRawResults.length > 0) {
+    if (resultsArea && !resultsArea.classList.contains('hidden') && (currentSearchRawResults.length > 0 || lastSearchQuery)) {
         renderSearchResults();
     }
 };
+
+document.addEventListener('libretvConfigUpdated', async (e) => {
+    if (!e?.detail?.sourcesChanged) return;
+    const resultsArea = document.getElementById('resultsArea');
+    if (!resultsArea || resultsArea.classList.contains('hidden') || !lastSearchQuery) return;
+
+    // Fetch newly enabled sources for the currently displayed search query in background
+    const missingSources = selectedAPIs.filter((code) => !lastSearchedSourceCodes.has(code));
+    if (missingSources.length === 0 || typeof searchByAPIAndKeyWord !== 'function') return;
+
+    const queryAtStart = lastSearchQuery;
+    missingSources.forEach((code) => lastSearchedSourceCodes.add(code));
+    try {
+        const extraArrays = await Promise.all(
+            missingSources.map((apiId) => searchByAPIAndKeyWord(apiId, queryAtStart).catch(() => []))
+        );
+        if (lastSearchQuery !== queryAtStart) return;
+
+        let extraResults = [];
+        extraArrays.forEach((arr) => {
+            if (Array.isArray(arr) && arr.length > 0) {
+                extraResults = extraResults.concat(arr);
+            }
+        });
+        if (extraResults.length === 0) return;
+
+        const yellowFilterEnabled = window.LibreAuth
+            ? window.LibreAuth.getSetting('yellowFilterEnabled', true)
+            : localStorage.getItem('yellowFilterEnabled') === 'true';
+        if (yellowFilterEnabled) {
+            const banned = ['伦理片', '福利', '里番动漫', '门事件', '萝莉少女', '制服诱惑', '国产传媒', 'cosplay', '黑丝诱惑', '无码', '日本无码', '有码', '日本有码', 'SWAG', '网红主播', '色情片', '同性片', '福利视频', '福利片'];
+            extraResults = extraResults.filter((item) => {
+                const typeName = item.type_name || '';
+                return !banned.some((keyword) => typeName.includes(keyword));
+            });
+        }
+
+        currentSearchRawResults = currentSearchRawResults.concat(extraResults);
+        currentSearchRawResults.sort((a, b) => {
+            const nameCompare = (a.vod_name || '').localeCompare(b.vod_name || '');
+            if (nameCompare !== 0) return nameCompare;
+            return (a.source_name || '').localeCompare(b.source_name || '');
+        });
+        renderSearchResults();
+    } catch {
+        // Silent incremental search refresh
+    }
+});
 
 // 添加当前播放的集数索引
 let currentEpisodeIndex = 0;
@@ -657,6 +707,8 @@ async function search() {
 
         currentSearchRawResults = allResults;
         activeSearchSourceFilter = 'all';
+        lastSearchQuery = query;
+        lastSearchedSourceCodes = new Set(activeSourcesSnapshot);
 
         // 显示结果区域，调整搜索区域
         document.getElementById('searchArea').classList.remove('flex-1');
@@ -719,9 +771,10 @@ function renderSearchResults() {
     const searchResultsCount = document.getElementById('searchResultsCount');
     if (!resultsDiv) return;
 
-    // 1. 自动过滤掉已被用户取消勾选的数据源结果
+    // 1. 自动过滤掉已被管理员或用户停用的数据源结果
     const enabledSet = new Set(selectedAPIs);
-    const eligibleResults = selectedAPIs.length > 0
+    const hasAuthoritativeSources = Boolean(window.LibreAuth && window.LibreAuth.isAuthenticated());
+    const eligibleResults = (selectedAPIs.length > 0 || hasAuthoritativeSources)
         ? currentSearchRawResults.filter(item => !item.source_code || enabledSet.has(item.source_code))
         : [...currentSearchRawResults];
 

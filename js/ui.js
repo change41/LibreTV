@@ -183,10 +183,8 @@ function renderSearchHistory() {
         deleteButton.onclick = function(e) {
             // 阻止事件冒泡，避免触发搜索
             e.stopPropagation();
-            // 删除对应历史记录
+            // 立即乐观移除并异步同步后台
             deleteSingleSearchHistory(item.text);
-            // 重新渲染搜索历史
-            renderSearchHistory();
         };
         tag.appendChild(deleteButton);
 
@@ -204,20 +202,22 @@ function renderSearchHistory() {
     });
 }
 
-// 删除单条搜索历史记录
-async function deleteSingleSearchHistory(query) {
+// 删除单条搜索历史记录（优先更新UI，后台合并异步同步）
+function deleteSingleSearchHistory(query) {
+    if (!query) return;
     try {
         if (window.LibreAuth && typeof window.LibreAuth.clearServerSearchHistory === 'function') {
-            await window.LibreAuth.clearServerSearchHistory(query);
+            window.LibreAuth.clearServerSearchHistory(query);
+        } else {
+            renderSearchHistory();
         }
     } catch (e) {
         console.error('删除单条搜索历史失败:', e);
-        showToast('删除单条搜索历史失败', 'error');
     }
 }
 
-// 清除搜索历史功能
-async function clearSearchHistory() {
+// 清除搜索历史功能（优先更新UI，后台异步同步）
+function clearSearchHistory() {
     if (window.isPasswordProtected && window.isPasswordVerified) {
         if (window.isPasswordProtected() && !window.isPasswordVerified()) {
             showPasswordModal && showPasswordModal();
@@ -226,10 +226,10 @@ async function clearSearchHistory() {
     }
     try {
         if (window.LibreAuth && typeof window.LibreAuth.clearServerSearchHistory === 'function') {
-            await window.LibreAuth.clearServerSearchHistory();
+            window.LibreAuth.clearServerSearchHistory();
+        } else {
+            renderSearchHistory();
         }
-        renderSearchHistory();
-        showToast('搜索历史已清除', 'success');
     } catch (e) {
         console.error('清除搜索历史失败:', e);
         showToast('清除搜索历史失败', 'error');
@@ -409,7 +409,7 @@ function formatPlaybackTime(seconds) {
     return `${minutes.toString().padStart(2, '0')}:${remainingSeconds.toString().padStart(2, '0')}`;
 }
 
-// 删除单个历史记录项
+// 删除单个历史记录项（优先更新UI与本地缓存，后台合并异步同步）
 function deleteHistoryItem(encodedUrl) {
     try {
         // 解码URL
@@ -417,18 +417,22 @@ function deleteHistoryItem(encodedUrl) {
 
         // 获取当前历史记录
         const history = getViewingHistory();
+        const removedItems = history.filter(item => item.url === url);
 
-        // 过滤掉要删除的项
+        // 过滤掉要删除的项并立即更新本地与UI
         const newHistory = history.filter(item => item.url !== url);
-
-        // 保存回localStorage
         localStorage.setItem('viewingHistory', JSON.stringify(newHistory));
-
-        // 重新加载历史记录显示
         loadViewingHistory();
 
-        // 显示成功提示
-        showToast('已删除该记录', 'success');
+        // 后台异步合并同步到服务端（不阻塞UI，不逐条弹窗提示）
+        if (window.LibreAuth && typeof window.LibreAuth.clearServerWatchHistory === 'function') {
+            for (const item of removedItems) {
+                const sid = item.showIdentifier || (item.sourceName && item.vod_id ? `${item.sourceName}_${item.vod_id}` : '');
+                if (sid) {
+                    window.LibreAuth.clearServerWatchHistory(sid);
+                }
+            }
+        }
     } catch (e) {
         console.error('删除历史记录项失败:', e);
         showToast('删除记录失败', 'error');
@@ -697,12 +701,14 @@ function addToViewingHistory(videoInfo) {
     }
 }
 
-// 清空观看历史
+// 清空观看历史（优先更新UI与本地缓存，后台异步同步）
 function clearViewingHistory() {
     try {
         localStorage.removeItem('viewingHistory');
-        loadViewingHistory(); // 重新加载空的历史记录
-        showToast('观看历史已清空', 'success');
+        loadViewingHistory(); // 立即更新UI为空状态
+        if (window.LibreAuth && typeof window.LibreAuth.clearServerWatchHistory === 'function') {
+            window.LibreAuth.clearServerWatchHistory();
+        }
     } catch (e) {
         // console.error('清除观看历史失败:', e);
         showToast('清除观看历史失败', 'error');

@@ -163,6 +163,40 @@
     }, 3200);
   }
 
+  const CONFIG_SYNC_CHANNEL_NAME = 'libretv_config_sync';
+  const CONFIG_SYNC_STORAGE_KEY = 'libretv_config_sync_ts';
+  let adminConfigSyncChannel = null;
+
+  function notifyFrontendConfigChanged(reason = 'admin_update') {
+    const ts = Date.now();
+    try {
+      if (typeof BroadcastChannel === 'function') {
+        if (!adminConfigSyncChannel) {
+          adminConfigSyncChannel = new BroadcastChannel(CONFIG_SYNC_CHANNEL_NAME);
+        }
+        adminConfigSyncChannel.postMessage({ type: 'config-changed', reason, at: ts });
+      }
+    } catch {
+      // Ignore BroadcastChannel errors
+    }
+    try {
+      localStorage.setItem(CONFIG_SYNC_STORAGE_KEY, String(ts));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function shouldNotifyFrontendForPath(path, method) {
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false;
+    return (
+      path.startsWith('/api/admin/sources') ||
+      path.startsWith('/api/admin/groups') ||
+      path.startsWith('/api/admin/users') ||
+      path.startsWith('/api/admin/settings') ||
+      path.startsWith('/api/admin/config/import')
+    );
+  }
+
   async function apiRequest(path, options = {}) {
     const method = (options.method || 'GET').toUpperCase();
     const headers = {
@@ -198,6 +232,10 @@
       err.status = res.status;
       err.data = data;
       throw err;
+    }
+
+    if (shouldNotifyFrontendForPath(path, method)) {
+      notifyFrontendConfigChanged(`${method}:${path}`);
     }
     return data;
   }
@@ -1294,7 +1332,7 @@
         Boolean(state.sourceTagFilter);
       tbody.innerHTML = hasQuery
         ? '<tr><td colspan="8" class="text-center text-slate-500 py-8">未找到匹配的数据源</td></tr>'
-        : '<tr><td colspan="8" class="text-center text-slate-400 py-8">暂未配置数据源，请点击右上角「批量导入」上传 <code class="text-sky-300">sources.example.json</code> 或点击「新增数据源」手动添加</td></tr>';
+        : '<tr><td colspan="8" class="text-center text-slate-400 py-8">暂未配置数据源，请点击右上角「数据源管理」批量导入 <code class="text-sky-300">sources.example.json</code> 或添加数据源</td></tr>';
       updateSourceSelectionBar();
       return;
     }
@@ -1987,10 +2025,9 @@
     });
 
     // Sources controls
-    document.getElementById('openCreateSourceBtn').addEventListener('click', () => openSourceModal(null));
     document.getElementById('sourceForm').addEventListener('submit', submitSourceForm);
 
-    // Quick-tag suggestion toggle (used by source modal & batch-set-tags modal)
+    // Quick-tag suggestion toggle (used by source edit/create modal & batch-set-tags modal)
     document.addEventListener('click', (e) => {
       const tagBtn = e.target.closest('[data-quick-tag]');
       if (!tagBtn) return;
@@ -2007,6 +2044,9 @@
 
     document.getElementById('sourceFormTags')?.addEventListener('input', () => {
       renderTagSuggestions('sourceFormTagSuggestions', 'sourceFormTags');
+    });
+    document.getElementById('sourceCreateTags')?.addEventListener('input', () => {
+      renderTagSuggestions('sourceCreateTagSuggestions', 'sourceCreateTags');
     });
     document.getElementById('batchSetTagsInput')?.addEventListener('input', () => {
       renderTagSuggestions('batchSetTagsSuggestions', 'batchSetTagsInput');
@@ -2133,15 +2173,56 @@
       updateImportPreviewHint();
     }
 
-    document.getElementById('openImportSourcesBtn')?.addEventListener('click', () => {
+    function updateSourceExportStats() {
+      const statsEl = document.getElementById('sourceExportStats');
+      if (!statsEl) return;
+      const catalog = getCatalogSources();
+      const total = catalog.length;
+      const enabledCount = catalog.filter((s) => s.enabled).length;
+      const adultCount = catalog.filter((s) => s.isAdult).length;
+      statsEl.textContent = `当前共有 ${total} 个数据源（已启用 ${enabledCount} 个 · 普通源 ${total - adultCount} 个 · 成人源 ${adultCount} 个）`;
+    }
+
+    function switchSourceManageTab(tab) {
+      const active = tab === 'export' || tab === 'create' ? tab : 'import';
+      document.querySelectorAll('[data-source-manage-tab]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.sourceManageTab === active);
+      });
+      document.querySelectorAll('[data-source-manage-panel]').forEach((panel) => {
+        panel.classList.toggle('hidden', panel.dataset.sourceManagePanel !== active);
+      });
+      if (active === 'export') {
+        updateSourceExportStats();
+      } else if (active === 'create') {
+        renderTagSuggestions('sourceCreateTagSuggestions', 'sourceCreateTags');
+      }
+    }
+
+    function openSourceManageModal(initialTab = 'import') {
       document.getElementById('sourceImportError')?.classList.add('hidden');
       document.getElementById('sourceImportResultBox')?.classList.add('hidden');
+      document.getElementById('sourceCreateError')?.classList.add('hidden');
       const defTagsInput = document.getElementById('sourceImportDefaultTags');
       if (defTagsInput && !defTagsInput.value.trim()) {
         defTagsInput.value = DEFAULT_SOURCE_TAG;
       }
+      const createTagsInput = document.getElementById('sourceCreateTags');
+      if (createTagsInput && !createTagsInput.value.trim()) {
+        createTagsInput.value = DEFAULT_SOURCE_TAG;
+      }
       switchImportModalTab('text');
-      document.getElementById('sourceImportModal')?.classList.remove('hidden');
+      updateSourceExportStats();
+      renderTagSuggestions('sourceCreateTagSuggestions', 'sourceCreateTags');
+      switchSourceManageTab(initialTab);
+      document.getElementById('sourceManageModal')?.classList.remove('hidden');
+    }
+
+    document.getElementById('openSourceManageModalBtn')?.addEventListener('click', () => {
+      openSourceManageModal('import');
+    });
+
+    document.querySelectorAll('[data-source-manage-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchSourceManageTab(btn.dataset.sourceManageTab));
     });
 
     document.querySelectorAll('[data-import-tab]').forEach((btn) => {
@@ -2208,8 +2289,9 @@
         showToast(`批量导入完成：新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}`, 'success');
         await loadSources();
         if (state.sourceFilter !== 'all' || state.sourceTagFilter || document.getElementById('sourceSearchInput')?.value.trim()) {
-          refreshAllSourcesCatalog();
+          await refreshAllSourcesCatalog();
         }
+        updateSourceExportStats();
       } catch (err) {
         if (errEl) {
           errEl.textContent = err.message || '导入失败';
@@ -2223,7 +2305,50 @@
       }
     });
 
+    document.getElementById('sourceCreateForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errorEl = document.getElementById('sourceCreateError');
+      errorEl?.classList.add('hidden');
+      const payload = {
+        name: document.getElementById('sourceCreateName').value.trim(),
+        code: document.getElementById('sourceCreateCode').value.trim(),
+        apiUrl: document.getElementById('sourceCreateApiUrl').value.trim(),
+        detailUrl: document.getElementById('sourceCreateDetailUrl').value.trim(),
+        tags: parseTagInput(document.getElementById('sourceCreateTags')?.value, true),
+        sortOrder: Number.parseInt(document.getElementById('sourceCreateSortOrder').value, 10) || 100,
+        enabled: document.getElementById('sourceCreateEnabled').checked,
+        isAdult: document.getElementById('sourceCreateIsAdult').checked,
+      };
+      try {
+        await apiRequest('/api/admin/sources', { method: 'POST', body: payload });
+        showToast(`已添加数据源 ${payload.name}`, 'success');
+        document.getElementById('sourceCreateForm').reset();
+        const tagsEl = document.getElementById('sourceCreateTags');
+        if (tagsEl) tagsEl.value = DEFAULT_SOURCE_TAG;
+        document.getElementById('sourceManageModal')?.classList.add('hidden');
+        await loadSources();
+        if (state.sourceFilter !== 'all' || state.sourceTagFilter || document.getElementById('sourceSearchInput')?.value.trim()) {
+          await refreshAllSourcesCatalog();
+        }
+      } catch (err) {
+        if (errorEl) {
+          errorEl.textContent = err.message || '添加数据源失败';
+          errorEl.classList.remove('hidden');
+        }
+      }
+    });
+
     document.getElementById('exportSourcesBtn')?.addEventListener('click', () => exportSourcesJson(null));
+    document.getElementById('exportEnabledSourcesBtn')?.addEventListener('click', () => {
+      const enabledIds = getCatalogSources()
+        .filter((s) => s.enabled)
+        .map((s) => s.id);
+      if (enabledIds.length === 0) {
+        showToast('当前没有已启用的数据源可导出', 'warning');
+        return;
+      }
+      exportSourcesJson(enabledIds);
+    });
 
     document.getElementById('runHealthCheckAllBtn').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
@@ -2245,10 +2370,6 @@
         btn.disabled = false;
       }
     });
-
-    document.getElementById('batchEnableNormalBtn').addEventListener('click', () => runBatchSource('enable_normal_only', '仅启用普通源'));
-    document.getElementById('batchEnableAllBtn').addEventListener('click', () => runBatchSource('enable_all', '全部启用'));
-    document.getElementById('batchDisableAllBtn').addEventListener('click', () => runBatchSource('disable_all', '全部停用'));
 
     // Multi-select batch controls
     document.getElementById('selectAllSourcesCheckbox')?.addEventListener('change', (e) => {

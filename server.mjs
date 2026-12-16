@@ -317,6 +317,14 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
         ? 'application/json, text/plain, */*'
         : '*/*';
 
+    const NON_RETRYABLE_CODES = new Set([
+      'ENOTFOUND',
+      'ERR_TLS_CERT_ALTNAME_INVALID',
+      'CERT_HAS_EXPIRED',
+      'DEPTH_ZERO_SELF_SIGNED_CERT',
+      'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    ]);
+
     const makeRequest = async () => {
       try {
         const upstreamHeaders = {
@@ -336,7 +344,8 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
         });
         return resUpstream;
       } catch (error) {
-        if (retries < maxRetries) {
+        const causeCode = error?.cause?.code || error?.code || '';
+        if (retries < maxRetries && !NON_RETRYABLE_CODES.has(causeCode)) {
           retries++;
           log(`重试请求 (${retries}/${maxRetries}): ${targetUrl}`);
           return makeRequest();
@@ -396,9 +405,35 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       res.end();
     }
   } catch (error) {
-    console.error('代理请求错误:', error.message, '| 目标URL:', targetUrl);
+    const cause = error?.cause;
+    const code = cause?.code || error?.code || '';
+    let hostLabel = '';
+    try {
+      hostLabel = targetUrl ? new URL(targetUrl).hostname : '';
+    } catch {
+      hostLabel = '';
+    }
+    let detail = cause?.message || error?.message || '上游请求失败';
+    let normalizedCode = code || 'UPSTREAM_FETCH_FAILED';
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+      normalizedCode = 'TIMEOUT';
+      detail = `上游连接超时 (${config.timeout}ms)`;
+    } else if (code === 'ENOTFOUND') {
+      detail = `上游域名无法解析 (${cause?.hostname || hostLabel})`;
+    } else if (code === 'ECONNREFUSED') {
+      detail = `上游拒绝连接 (${hostLabel})`;
+    } else if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET') {
+      detail = `上游连接中断 (${hostLabel})`;
+    } else if (code && code.includes('CERT')) {
+      detail = `上游 HTTPS 证书异常 (${code})`;
+    }
+    log(`代理上游不可达 [${normalizedCode}]: ${detail} | 目标URL: ${targetUrl}`);
     if (!res.headersSent) {
-      res.status(502).send(`请求失败: ${error.message}`);
+      res.status(502).json({
+        success: false,
+        code: normalizedCode,
+        error: detail,
+      });
     }
   }
 });

@@ -9,6 +9,11 @@
   const AUTH_CACHE_KEY = 'libretv_auth_cache_v1';
   const AUTH_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
   const PREFS_DEBOUNCE_MS = 800;
+  const HISTORY_DELETE_DEBOUNCE_MS = 450;
+  const CONFIG_SYNC_CHANNEL_NAME = 'libretv_config_sync';
+  const CONFIG_SYNC_STORAGE_KEY = 'libretv_config_sync_ts';
+  const BG_CONFIG_SYNC_MIN_INTERVAL_MS = 3000;
+  const BG_CONFIG_SYNC_POLL_INTERVAL_MS = 60 * 1000;
 
   const state = {
     initialized: false,
@@ -41,6 +46,27 @@
   let pendingPrefTimer = null;
   let prefSyncInFlight = false;
   let prefSyncNoticeTimer = null;
+
+  // Coalesced async deletion queues for search history and viewing history
+  let searchHistoryVersion = 0;
+  let pendingSearchClearAll = false;
+  let pendingSearchDeleteKeywords = new Set();
+  let pendingSearchDeleteTimer = null;
+  let searchDeleteInFlight = false;
+
+  let pendingWatchClearAll = false;
+  let pendingWatchDeleteIds = new Set();
+  let pendingWatchDeleteTimer = null;
+  let watchDeleteInFlight = false;
+
+  // Silent background config sync state (detects admin source/permission updates automatically)
+  let bgConfigSyncInFlight = false;
+  let bgConfigSyncQueued = false;
+  let lastBgConfigSyncAt = 0;
+  let currentConfigFingerprint = '';
+  let currentSourcesFingerprint = '';
+  let configSyncPollTimer = null;
+  let configSyncChannel = null;
 
   function escapeHtml(value) {
     return String(value ?? '')
@@ -122,13 +148,31 @@
     }
   }
 
-  function handleUnauthorized() {
-    clearAuthCache();
+  function resetPendingAsyncQueues() {
     pendingPrefPatch = {};
     if (pendingPrefTimer) {
       clearTimeout(pendingPrefTimer);
       pendingPrefTimer = null;
     }
+    pendingSearchClearAll = false;
+    pendingSearchDeleteKeywords.clear();
+    if (pendingSearchDeleteTimer) {
+      clearTimeout(pendingSearchDeleteTimer);
+      pendingSearchDeleteTimer = null;
+    }
+    pendingWatchClearAll = false;
+    pendingWatchDeleteIds.clear();
+    if (pendingWatchDeleteTimer) {
+      clearTimeout(pendingWatchDeleteTimer);
+      pendingWatchDeleteTimer = null;
+    }
+  }
+
+  function handleUnauthorized() {
+    clearAuthCache();
+    resetPendingAsyncQueues();
+    currentConfigFingerprint = '';
+    currentSourcesFingerprint = '';
     state.authenticated = false;
     state.user = null;
     state.group = null;
@@ -223,7 +267,75 @@
     }
   }
 
-  function applyEffectiveConfig(payload, { persistCache = true, preserveExpiry = false, fullRenderPrefs = true } = {}) {
+  function computeSourcesFingerprint(payload) {
+    const allowed = Array.isArray(payload?.allowedSources) ? payload.allowedSources : [];
+    const active = Array.isArray(payload?.activeSourceCodes)
+      ? payload.activeSourceCodes
+      : allowed.map((s) => s.code);
+    return JSON.stringify({
+      allowed: allowed.map((s) => ({
+        code: s.code,
+        name: s.name,
+        api_url: s.api_url,
+        detail_url: s.detail_url || '',
+        is_adult: Boolean(s.is_adult),
+        tags: Array.isArray(s.tags) ? s.tags : [],
+      })),
+      active,
+    });
+  }
+
+  function computeConfigFingerprint(payload) {
+    const allowed = Array.isArray(payload?.allowedSources) ? payload.allowedSources : [];
+    const active = Array.isArray(payload?.activeSourceCodes)
+      ? payload.activeSourceCodes
+      : allowed.map((s) => s.code);
+    return JSON.stringify({
+      user: payload?.user
+        ? {
+            id: payload.user.id,
+            username: payload.user.username,
+            displayName: payload.user.displayName,
+            role: payload.user.role,
+          }
+        : null,
+      group: payload?.group
+        ? {
+            id: payload.group.id,
+            name: payload.group.name,
+            allowedTags: Array.isArray(payload.group.allowedTags) ? payload.group.allowedTags : [],
+          }
+        : null,
+      siteName: payload?.siteName || '',
+      siteDescription: payload?.siteDescription || '',
+      effectiveSettings: payload?.effectiveSettings || {},
+      delegatedSwitches: payload?.delegatedSwitches || {},
+      allowed: allowed.map((s) => ({
+        code: s.code,
+        name: s.name,
+        api_url: s.api_url,
+        detail_url: s.detail_url || '',
+        is_adult: Boolean(s.is_adult),
+        tags: Array.isArray(s.tags) ? s.tags : [],
+        lastLatencyMs: s.lastLatencyMs ?? null,
+        lastCheckOk: s.lastCheckOk ?? null,
+      })),
+      active,
+    });
+  }
+
+  function applyEffectiveConfig(
+    payload,
+    {
+      persistCache = true,
+      preserveExpiry = false,
+      fullRenderPrefs = true,
+      emitReady = true,
+      emitUpdated = false,
+      sourcesChanged = false,
+      updateReason = 'apply',
+    } = {}
+  ) {
     state.authenticated = true;
     state.needsSetup = false;
     state.user = payload.user || state.user;
@@ -239,11 +351,15 @@
       : state.allowedSources.map((s) => s.code);
     state.retention = payload.retention || state.retention;
 
+    const snapshot = buildAuthSnapshotPayload();
+    currentConfigFingerprint = computeConfigFingerprint(snapshot);
+    currentSourcesFingerprint = computeSourcesFingerprint(snapshot);
+
     rebuildSourceMetaMap();
     syncRuntimeGlobalsAndStorage();
 
     if (persistCache && state.user) {
-      saveAuthCache(buildAuthSnapshotPayload(), preserveExpiry);
+      saveAuthCache(snapshot, preserveExpiry);
     }
 
     if (state.siteName) {
@@ -269,7 +385,20 @@
       window.renderDoubanTags();
     }
 
-    document.dispatchEvent(new CustomEvent('libretvConfigReady', { detail: state }));
+    if (emitReady) {
+      document.dispatchEvent(new CustomEvent('libretvConfigReady', { detail: state }));
+    }
+    if (emitUpdated) {
+      document.dispatchEvent(
+        new CustomEvent('libretvConfigUpdated', {
+          detail: {
+            state,
+            sourcesChanged: Boolean(sourcesChanged),
+            reason: updateReason,
+          },
+        })
+      );
+    }
   }
 
   function renderTopUserControls() {
@@ -612,9 +741,17 @@
       state.recentSearches = [];
       return [];
     }
+    const reqVersion = searchHistoryVersion;
     try {
       const res = await apiFetch('/api/me/searches?limit=8');
-      state.recentSearches = res.items || [];
+      // Ignore stale responses if the user deleted/cleared search history while request was in-flight
+      if (reqVersion !== searchHistoryVersion) {
+        return state.recentSearches;
+      }
+      const items = Array.isArray(res.items) ? res.items : [];
+      state.recentSearches = pendingSearchClearAll
+        ? []
+        : items.filter((it) => !pendingSearchDeleteKeywords.has(it.text));
       if (typeof window.renderSearchHistory === 'function') {
         window.renderSearchHistory();
       }
@@ -639,22 +776,174 @@
 
   async function logSearch(keyword, sourcesUsed = [], resultCount = 0) {
     if (!state.authenticated || !keyword) return;
+    const trimmed = String(keyword).trim();
+    if (!trimmed) return;
+
+    // Optimistically update local recent searches immediately
+    if (state.effectiveSettings.allowSearchHistory) {
+      searchHistoryVersion += 1;
+      pendingSearchClearAll = false;
+      pendingSearchDeleteKeywords.delete(trimmed);
+      const next = [
+        { text: trimmed, timestamp: Date.now() },
+        ...(state.recentSearches || []).filter((item) => item.text !== trimmed),
+      ].slice(0, 8);
+      state.recentSearches = next;
+      if (typeof window.renderSearchHistory === 'function') {
+        window.renderSearchHistory();
+      }
+    }
+
     try {
       await apiFetch('/api/logs/search', {
         method: 'POST',
-        body: { keyword, sourcesUsed, resultCount },
+        body: { keyword: trimmed, sourcesUsed, resultCount },
+        keepalive: true,
       });
-      await loadServerRecentSearches();
     } catch {
       // Non-blocking search log
     }
   }
 
-  async function clearServerSearchHistory(keyword = null) {
+  function clearServerSearchHistory(keyword = null) {
+    searchHistoryVersion += 1;
+    const trimmed = keyword ? String(keyword).trim() : '';
+
+    // 1. Immediate optimistic UI & local memory update (0ms perceived latency)
+    if (trimmed) {
+      state.recentSearches = (state.recentSearches || []).filter((item) => item.text !== trimmed);
+    } else {
+      state.recentSearches = [];
+    }
+    if (typeof window.renderSearchHistory === 'function') {
+      window.renderSearchHistory();
+    }
+
     if (!state.authenticated) return;
-    const qs = keyword ? `?keyword=${encodeURIComponent(keyword)}` : '';
-    await apiFetch(`/api/me/searches${qs}`, { method: 'DELETE' });
-    await loadServerRecentSearches();
+
+    // 2. Coalesce rapid single deletions or collapse into a single clearAll async request
+    if (!trimmed) {
+      pendingSearchClearAll = true;
+      pendingSearchDeleteKeywords.clear();
+    } else if (!pendingSearchClearAll) {
+      pendingSearchDeleteKeywords.add(trimmed);
+    }
+
+    if (pendingSearchDeleteTimer) {
+      clearTimeout(pendingSearchDeleteTimer);
+    }
+    pendingSearchDeleteTimer = setTimeout(() => {
+      pendingSearchDeleteTimer = null;
+      flushPendingSearchHistoryDeletes();
+    }, HISTORY_DELETE_DEBOUNCE_MS);
+  }
+
+  async function flushPendingSearchHistoryDeletes({ keepalive = false } = {}) {
+    if (!state.authenticated) {
+      pendingSearchClearAll = false;
+      pendingSearchDeleteKeywords.clear();
+      return;
+    }
+    if (!pendingSearchClearAll && pendingSearchDeleteKeywords.size === 0) return;
+
+    if (searchDeleteInFlight && !keepalive) {
+      if (!pendingSearchDeleteTimer) {
+        pendingSearchDeleteTimer = setTimeout(() => {
+          pendingSearchDeleteTimer = null;
+          flushPendingSearchHistoryDeletes();
+        }, 300);
+      }
+      return;
+    }
+
+    const doClearAll = pendingSearchClearAll;
+    const keywords = doClearAll ? [] : Array.from(pendingSearchDeleteKeywords);
+    pendingSearchClearAll = false;
+    pendingSearchDeleteKeywords.clear();
+    searchDeleteInFlight = true;
+
+    try {
+      const body = doClearAll ? { clearAll: true } : { keywords };
+      await apiFetch('/api/me/searches', {
+        method: 'DELETE',
+        body,
+        keepalive,
+      });
+    } catch (err) {
+      console.warn('后台异步清理搜索记录失败:', err);
+    } finally {
+      searchDeleteInFlight = false;
+      if (!keepalive && (pendingSearchClearAll || pendingSearchDeleteKeywords.size > 0) && !pendingSearchDeleteTimer) {
+        pendingSearchDeleteTimer = setTimeout(() => {
+          pendingSearchDeleteTimer = null;
+          flushPendingSearchHistoryDeletes();
+        }, 300);
+      }
+    }
+  }
+
+  function clearServerWatchHistory(showIdentifier = null) {
+    if (!state.authenticated) return;
+    const trimmed = showIdentifier ? String(showIdentifier).trim() : '';
+
+    if (!trimmed) {
+      pendingWatchClearAll = true;
+      pendingWatchDeleteIds.clear();
+    } else if (!pendingWatchClearAll) {
+      pendingWatchDeleteIds.add(trimmed);
+    }
+
+    if (pendingWatchDeleteTimer) {
+      clearTimeout(pendingWatchDeleteTimer);
+    }
+    pendingWatchDeleteTimer = setTimeout(() => {
+      pendingWatchDeleteTimer = null;
+      flushPendingWatchHistoryDeletes();
+    }, HISTORY_DELETE_DEBOUNCE_MS);
+  }
+
+  async function flushPendingWatchHistoryDeletes({ keepalive = false } = {}) {
+    if (!state.authenticated) {
+      pendingWatchClearAll = false;
+      pendingWatchDeleteIds.clear();
+      return;
+    }
+    if (!pendingWatchClearAll && pendingWatchDeleteIds.size === 0) return;
+
+    if (watchDeleteInFlight && !keepalive) {
+      if (!pendingWatchDeleteTimer) {
+        pendingWatchDeleteTimer = setTimeout(() => {
+          pendingWatchDeleteTimer = null;
+          flushPendingWatchHistoryDeletes();
+        }, 300);
+      }
+      return;
+    }
+
+    const doClearAll = pendingWatchClearAll;
+    const showIdentifiers = doClearAll ? [] : Array.from(pendingWatchDeleteIds);
+    pendingWatchClearAll = false;
+    pendingWatchDeleteIds.clear();
+    watchDeleteInFlight = true;
+
+    try {
+      const body = doClearAll ? { clearAll: true } : { showIdentifiers };
+      await apiFetch('/api/me/watch-history', {
+        method: 'DELETE',
+        body,
+        keepalive,
+      });
+    } catch (err) {
+      console.warn('后台异步清理观看历史失败:', err);
+    } finally {
+      watchDeleteInFlight = false;
+      if (!keepalive && (pendingWatchClearAll || pendingWatchDeleteIds.size > 0) && !pendingWatchDeleteTimer) {
+        pendingWatchDeleteTimer = setTimeout(() => {
+          pendingWatchDeleteTimer = null;
+          flushPendingWatchHistoryDeletes();
+        }, 300);
+      }
+    }
   }
 
   function updateCachedSourceSpeeds(speedList) {
@@ -676,7 +965,145 @@
     if (changed) {
       rebuildSourceMetaMap();
       syncRuntimeGlobalsAndStorage();
-      saveAuthCache(buildAuthSnapshotPayload(), true);
+      const snapshot = buildAuthSnapshotPayload();
+      currentConfigFingerprint = computeConfigFingerprint(snapshot);
+      saveAuthCache(snapshot, true);
+    }
+  }
+
+  /**
+   * Silently fetch /api/auth/me in background to pick up admin data source, tag,
+   * or permission changes without requiring any manual user action.
+   * Preserves 30-day local cache on transient network errors; triggers re-login ONLY on 401/unauthenticated.
+   */
+  async function syncEffectiveConfigInBackground({ force = false, reason = 'auto' } = {}) {
+    if (!state.authenticated) return false;
+    if (bgConfigSyncInFlight) {
+      if (force) bgConfigSyncQueued = true;
+      return false;
+    }
+    const now = Date.now();
+    if (!force && now - lastBgConfigSyncAt < BG_CONFIG_SYNC_MIN_INTERVAL_MS) {
+      return false;
+    }
+
+    bgConfigSyncInFlight = true;
+    lastBgConfigSyncAt = now;
+
+    try {
+      const res = await fetch('/api/auth/me', {
+        method: 'GET',
+        headers: { 'X-Requested-With': 'LibreTV-Client' },
+        credentials: 'include',
+        cache: 'no-store',
+      });
+
+      if (res.status === 401) {
+        handleUnauthorized();
+        return false;
+      }
+      if (!res.ok) {
+        // Ignore transient 5xx/proxy errors to preserve 30-day offline/resilient boot cache
+        return false;
+      }
+
+      const me = await res.json().catch(() => null);
+      if (!me || typeof me !== 'object') return false;
+
+      if (!me.authenticated || !me.user) {
+        handleUnauthorized();
+        return false;
+      }
+
+      // Preserve any unsynced optimistic user preference adjustments
+      const merged = { ...me };
+      if (Object.keys(pendingPrefPatch).length > 0) {
+        merged.effectiveSettings = { ...(merged.effectiveSettings || {}) };
+        const allowedSet = new Set((merged.allowedSources || []).map((s) => s.code));
+        for (const [k, v] of Object.entries(pendingPrefPatch)) {
+          if (k === 'selectedSourceCodes' && Array.isArray(v)) {
+            const validSelected = v.filter((code) => allowedSet.has(code));
+            if (validSelected.length > 0) {
+              merged.activeSourceCodes = validSelected;
+            }
+          } else if (typeof v === 'boolean') {
+            merged.effectiveSettings[k] = v;
+          }
+        }
+      }
+
+      const nextFingerprint = computeConfigFingerprint(merged);
+      const nextSourcesFingerprint = computeSourcesFingerprint(merged);
+      if (nextFingerprint === currentConfigFingerprint) {
+        return false;
+      }
+
+      const sourcesChanged = nextSourcesFingerprint !== currentSourcesFingerprint;
+      applyEffectiveConfig(merged, {
+        persistCache: true,
+        preserveExpiry: true,
+        fullRenderPrefs: true,
+        emitReady: false,
+        emitUpdated: true,
+        sourcesChanged,
+        updateReason: reason,
+      });
+      return true;
+    } catch {
+      // Transient network error: keep local 30-day cache intact
+      return false;
+    } finally {
+      bgConfigSyncInFlight = false;
+      if (bgConfigSyncQueued) {
+        bgConfigSyncQueued = false;
+        setTimeout(() => {
+          syncEffectiveConfigInBackground({ force: true, reason: 'queued' });
+        }, 250);
+      }
+    }
+  }
+
+  function setupAutoConfigSync() {
+    // 1. Same-browser instant sync via BroadcastChannel when admin modifies sources/groups/users
+    if (typeof BroadcastChannel === 'function' && !configSyncChannel) {
+      try {
+        configSyncChannel = new BroadcastChannel(CONFIG_SYNC_CHANNEL_NAME);
+        configSyncChannel.addEventListener('message', (event) => {
+          if (event?.data?.type === 'config-changed') {
+            syncEffectiveConfigInBackground({ force: true, reason: event.data.reason || 'admin_broadcast' });
+          }
+        });
+      } catch {
+        configSyncChannel = null;
+      }
+    }
+
+    // 2. Cross-tab fallback via localStorage storage event
+    window.addEventListener('storage', (e) => {
+      if (e.key === CONFIG_SYNC_STORAGE_KEY && e.newValue) {
+        syncEffectiveConfigInBackground({ force: true, reason: 'storage_broadcast' });
+      }
+    });
+
+    // 3. Re-sync when user switches back to this tab or focuses window (handles cross-device admin changes)
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && state.authenticated) {
+        syncEffectiveConfigInBackground({ force: false, reason: 'visibility' });
+      }
+    });
+    window.addEventListener('focus', () => {
+      if (state.authenticated) {
+        syncEffectiveConfigInBackground({ force: false, reason: 'focus' });
+      }
+    });
+
+    // 4. Periodic silent check while tab stays open (every 60s)
+    if (!configSyncPollTimer) {
+      configSyncPollTimer = setInterval(() => {
+        if (document.visibilityState === 'visible' && state.authenticated) {
+          syncEffectiveConfigInBackground({ force: false, reason: 'poll' });
+        }
+      }, BG_CONFIG_SYNC_POLL_INTERVAL_MS);
     }
   }
 
@@ -688,6 +1115,8 @@
         state.initialized = true;
         hideAuthModal();
         applyEffectiveConfig(cached.payload, { persistCache: false });
+        // Non-blocking background sync: immediately pick up any admin source/policy updates
+        syncEffectiveConfigInBackground({ force: true, reason: 'boot' }).catch(() => {});
         // Non-blocking background recent searches fetch (will automatically trigger re-login only if 401)
         if (document.getElementById('recentSearches')) {
           loadServerRecentSearches().catch(() => {});
@@ -867,11 +1296,9 @@
     if (logoutBtn) {
       logoutBtn.addEventListener('click', async () => {
         clearAuthCache();
-        pendingPrefPatch = {};
-        if (pendingPrefTimer) {
-          clearTimeout(pendingPrefTimer);
-          pendingPrefTimer = null;
-        }
+        resetPendingAsyncQueues();
+        currentConfigFingerprint = '';
+        currentSourcesFingerprint = '';
         await apiFetch('/api/auth/logout', { method: 'POST', body: {}, skipAuthRedirect: true }).catch(() => {});
         state.authenticated = false;
         state.user = null;
@@ -881,13 +1308,16 @@
       });
     }
 
-    // Flush queued preference edits before tab hide/navigation
-    window.addEventListener('pagehide', () => {
+    // Flush queued preference & history delete edits before tab hide/navigation
+    const flushAllPendingAsync = () => {
       flushPendingPreferences({ keepalive: true });
-    });
+      flushPendingSearchHistoryDeletes({ keepalive: true });
+      flushPendingWatchHistoryDeletes({ keepalive: true });
+    };
+    window.addEventListener('pagehide', flushAllPendingAsync);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
-        flushPendingPreferences({ keepalive: true });
+        flushAllPendingAsync();
       }
     });
   }
@@ -904,9 +1334,12 @@
     getSourceMeta: (code) => state.sourceMetaMap[code] || null,
     getAllowedSources: () => state.allowedSources || [],
     updateCachedSourceSpeeds,
+    syncEffectiveConfigInBackground,
     handleUnauthorized,
     clearAuthCache,
     flushPendingPreferences,
+    flushPendingSearchHistoryDeletes,
+    flushPendingWatchHistoryDeletes,
     showAuthModal,
     hideAuthModal,
     refreshSession,
@@ -914,12 +1347,14 @@
     recordWatchHistory,
     logSearch,
     clearServerSearchHistory,
+    clearServerWatchHistory,
   };
 
   window.toggleUserPrefsPanel = toggleUserPrefsPanel;
 
   document.addEventListener('DOMContentLoaded', async () => {
     bindFrontendAuthUi();
+    setupAutoConfigSync();
     await refreshSession({ forceNetwork: false });
   });
 })();

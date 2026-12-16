@@ -319,9 +319,7 @@
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <button id="runHealthCheckAllBtn" type="button" class="btn-secondary whitespace-nowrap shrink-0">立即全量测速</button>
-                <button id="openImportSourcesBtn" type="button" class="btn-secondary whitespace-nowrap shrink-0">批量导入</button>
-                <button id="exportSourcesBtn" type="button" class="btn-secondary whitespace-nowrap shrink-0">导出 JSON</button>
-                <button id="openCreateSourceBtn" type="button" class="btn-primary whitespace-nowrap shrink-0">添加数据源</button>
+                <button id="openSourceManageModalBtn" type="button" class="btn-primary whitespace-nowrap shrink-0">数据源管理</button>
               </div>
             </div>
             <div id="sourceHealthBanner" class="px-5 py-3 border-b border-slate-800/80 bg-slate-900/40 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
@@ -340,14 +338,11 @@
                 <button type="button" class="segmented-btn" data-source-filter="disabled">已停用</button>
                 <button type="button" class="segmented-btn" data-source-filter="auto_disabled">自动禁用</button>
               </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <button id="batchEnableNormalBtn" type="button" class="btn-secondary text-xs py-1.5 px-2.5 whitespace-nowrap">仅启用普通源</button>
-                <button id="batchEnableAllBtn" type="button" class="btn-secondary text-xs py-1.5 px-2.5 whitespace-nowrap">全部启用</button>
-                <button id="batchDisableAllBtn" type="button" class="btn-secondary text-xs py-1.5 px-2.5 whitespace-nowrap">全部停用</button>
-                <select id="sourceTagFilter" class="field-select text-xs py-1.5 w-auto min-w-[120px]" aria-label="按标签筛选数据源">
+              <div class="flex items-center gap-2 flex-nowrap w-full sm:w-auto">
+                <select id="sourceTagFilter" class="field-select text-xs py-1.5 w-auto min-w-[130px] shrink-0" aria-label="按标签筛选数据源">
                   <option value="">全部标签</option>
                 </select>
-                <input id="sourceSearchInput" type="search" class="field-input max-w-xs" placeholder="搜索名称、标识、标签或地址..." aria-label="搜索数据源">
+                <input id="sourceSearchInput" type="search" class="field-input flex-1 min-w-0 sm:w-64" placeholder="搜索名称、标识、标签或地址..." aria-label="搜索数据源">
               </div>
             </div>
             <!-- 选中数据源后的批量操作栏 -->
@@ -822,14 +817,23 @@
     </div>
   </div>
 
-  <!-- MODAL: BATCH IMPORT DATA SOURCES (JSON + MULTI-LINE TEXT) -->
-  <div id="sourceImportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sourceImportModalTitle">
-    <div class="modal-dialog" style="max-width: 640px;">
+  <!-- MODAL: UNIFIED DATA SOURCE MANAGEMENT (BATCH IMPORT / EXPORT JSON / ADD SOURCE) -->
+  <div id="sourceManageModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sourceManageModalTitle">
+    <div class="modal-dialog" style="max-width: 660px;">
       <div class="modal-header">
-        <h3 id="sourceImportModalTitle" class="text-base font-semibold text-slate-100">批量导入数据源</h3>
-        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="sourceImportModal" aria-label="关闭批量导入弹窗">关闭</button>
+        <div class="flex flex-wrap items-center gap-3">
+          <h3 id="sourceManageModalTitle" class="text-base font-semibold text-slate-100">数据源管理</h3>
+          <div class="segmented-group" role="tablist" aria-label="数据源管理功能切换">
+            <button type="button" class="segmented-btn active" data-source-manage-tab="import">批量导入</button>
+            <button type="button" class="segmented-btn" data-source-manage-tab="export">导出 JSON</button>
+            <button type="button" class="segmented-btn" data-source-manage-tab="create">添加数据源</button>
+          </div>
+        </div>
+        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="sourceManageModal" aria-label="关闭数据源管理弹窗">关闭</button>
       </div>
-      <form id="sourceImportForm" class="flex flex-col flex-1 min-h-0">
+
+      <!-- TAB 1: BATCH IMPORT -->
+      <form id="sourceImportForm" data-source-manage-panel="import" class="flex flex-col flex-1 min-h-0">
         <div class="modal-body space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="segmented-group" role="tablist" aria-label="导入方式切换">
@@ -875,8 +879,78 @@
           <p id="sourceImportError" class="text-sm text-danger hidden" role="alert"></p>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn-secondary" data-close-modal="sourceImportModal">关闭</button>
+          <button type="button" class="btn-secondary" data-close-modal="sourceManageModal">关闭</button>
           <button id="sourceImportSubmitBtn" type="submit" class="btn-primary">开始导入</button>
+        </div>
+      </form>
+
+      <!-- TAB 2: EXPORT JSON -->
+      <div data-source-manage-panel="export" class="hidden flex flex-col flex-1 min-h-0">
+        <div class="modal-body space-y-4">
+          <div class="bg-slate-950/70 border border-slate-800 rounded-md p-4 space-y-2">
+            <div class="text-sm font-medium text-slate-100">导出标准 JSON 配置文件</div>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              导出的 JSON 包含数据源名称、标识代码、接口地址、标签、排序与启用状态，可直接备份或重新通过「批量导入」恢复迁移。
+            </p>
+            <div id="sourceExportStats" class="pt-1 text-xs text-sky-400 tabular-nums"></div>
+          </div>
+          <div class="flex flex-wrap items-center gap-3">
+            <button id="exportSourcesBtn" type="button" class="btn-primary whitespace-nowrap">导出全部数据源 JSON</button>
+            <button id="exportEnabledSourcesBtn" type="button" class="btn-secondary whitespace-nowrap">仅导出已启用数据源</button>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="sourceManageModal">关闭</button>
+        </div>
+      </div>
+
+      <!-- TAB 3: ADD DATA SOURCE -->
+      <form id="sourceCreateForm" data-source-manage-panel="create" class="hidden flex flex-col flex-1 min-h-0">
+        <div class="modal-body space-y-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label for="sourceCreateName" class="field-label">数据源名称</label>
+              <input id="sourceCreateName" type="text" class="field-input" placeholder="例如 极速影视资源" required>
+            </div>
+            <div>
+              <label for="sourceCreateCode" class="field-label">唯一标识代码</label>
+              <input id="sourceCreateCode" type="text" class="field-input tabular-nums" placeholder="例如 jisu_custom（留空自动生成）">
+            </div>
+          </div>
+          <div>
+            <label for="sourceCreateApiUrl" class="field-label">API 接口地址</label>
+            <input id="sourceCreateApiUrl" type="url" class="field-input tabular-nums" placeholder="https://example.com/api.php/provide/vod" required>
+          </div>
+          <div>
+            <label for="sourceCreateDetailUrl" class="field-label">Detail 页面基础地址（可选）</label>
+            <input id="sourceCreateDetailUrl" type="url" class="field-input tabular-nums" placeholder="https://example.com">
+          </div>
+          <div>
+            <label for="sourceCreateTags" class="field-label">资源标签 <span class="text-slate-500 font-normal">（多个用逗号或空格分隔，留空自动使用“默认”）</span></label>
+            <input id="sourceCreateTags" type="text" class="field-input" value="默认" placeholder="例如：影视, 常规">
+            <div id="sourceCreateTagSuggestions" class="mt-2 flex flex-wrap items-center gap-1.5"></div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+            <div>
+              <label for="sourceCreateSortOrder" class="field-label">排序权重（越小越靠前）</label>
+              <input id="sourceCreateSortOrder" type="number" class="field-input tabular-nums" value="100">
+            </div>
+            <div class="space-y-2 pt-4">
+              <label class="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <input id="sourceCreateEnabled" type="checkbox" checked>
+                启用此数据源
+              </label>
+              <label class="flex items-center gap-2 text-sm text-rose-300 cursor-pointer">
+                <input id="sourceCreateIsAdult" type="checkbox">
+                标记为成人/黄色资源站
+              </label>
+            </div>
+          </div>
+          <p id="sourceCreateError" class="text-sm text-danger hidden" role="alert"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="sourceManageModal">关闭</button>
+          <button type="submit" class="btn-primary">添加数据源</button>
         </div>
       </form>
     </div>
@@ -942,6 +1016,6 @@
   <!-- Toast -->
   <div id="adminToast" class="admin-toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="js/admin.js?v=20261216"></script>
+  <script src="js/admin.js?v=20261216b"></script>
 </body>
 </html>
