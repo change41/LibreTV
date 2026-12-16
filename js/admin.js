@@ -15,20 +15,78 @@
     logs: '观看与搜索记录',
   };
 
+  const AUTH_CACHE_KEY = 'libretv_auth_cache_v1';
+  const AUTH_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const ASYNC_SYNC_DEBOUNCE_MS = 800;
+  const DEFAULT_SOURCE_TAG = '默认';
+
   const state = {
     currentUser: null,
     activeTab: 'overview',
     switchMeta: {},
     groups: [],
     sources: [],
+    allSources: [],
+    availableTags: [],
     users: [],
     globalSettings: null,
     sourceFilter: 'all',
+    sourceTagFilter: '',
+    selectedSourceIds: new Set(),
+    importTab: 'text',
+    detailModalSourceId: null,
     logTab: 'watch',
     logOffset: 0,
     logLimit: 25,
     logTotal: 0,
   };
+
+  // Coalesced async queues for admin settings & source enable toggles
+  const pendingSourceStateMap = new Map();
+  let pendingSourceStateTimer = null;
+  let pendingSettingsTimer = null;
+  let settingsStatusHideTimer = null;
+  let sourceStatusHideTimer = null;
+
+  function readAdminAuthCache() {
+    try {
+      const raw = localStorage.getItem(AUTH_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.payload || !parsed.payload.user) return null;
+      if (!Number.isFinite(parsed.expiresAt) || Date.now() >= parsed.expiresAt) {
+        localStorage.removeItem(AUTH_CACHE_KEY);
+        return null;
+      }
+      return parsed.payload;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveAdminAuthCache(payload) {
+    try {
+      localStorage.setItem(
+        AUTH_CACHE_KEY,
+        JSON.stringify({
+          version: 1,
+          savedAt: Date.now(),
+          expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+          payload,
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  function clearAdminAuthCache() {
+    try {
+      localStorage.removeItem(AUTH_CACHE_KEY);
+    } catch {
+      // ignore
+    }
+  }
 
   // ---- Safe HTML escaping & formatting ----
   function escapeHtml(value) {
@@ -122,7 +180,17 @@
       headers,
       body,
       credentials: 'include',
+      keepalive: Boolean(options.keepalive),
     });
+
+    if (res.status === 401 && !options.skipAuthRedirect) {
+      clearAdminAuthCache();
+      state.currentUser = null;
+      showAdminAuthGate('login', '登录状态已过期，请重新登录管理后台。');
+      const err = new Error('登录状态已过期，请重新登录');
+      err.status = 401;
+      throw err;
+    }
 
     const data = await res.json().catch(() => ({ ok: false, error: `请求失败 (${res.status})` }));
     if (!res.ok) {
@@ -134,8 +202,7 @@
     return data;
   }
 
-  // ---- Auth Bootstrap & Gate ----
-  async function bootstrapAuth() {
+  function showAdminAuthGate(mode, subtitleText = '') {
     const authGate = document.getElementById('authGate');
     const adminApp = document.getElementById('adminApp');
     const setupForm = document.getElementById('setupForm');
@@ -147,40 +214,73 @@
     setupForm.classList.add('hidden');
     loginForm.classList.add('hidden');
     forbiddenNotice.classList.add('hidden');
+    authGate.classList.remove('hidden');
+    adminApp.classList.add('hidden');
+
+    if (mode === 'setup') {
+      titleEl.textContent = '初始化管理员账号';
+      subEl.textContent = subtitleText || '首次启动 LibreTV 管理后台，请先创建首个管理员账号。创建后该引导页将自动锁定。';
+      setupForm.classList.remove('hidden');
+    } else if (mode === 'forbidden') {
+      titleEl.textContent = '权限不足';
+      subEl.textContent = subtitleText;
+      forbiddenNotice.classList.remove('hidden');
+    } else {
+      titleEl.textContent = '管理员登录';
+      subEl.textContent = subtitleText || '请输入管理员账号与密码进入集中控制台。';
+      loginForm.classList.remove('hidden');
+    }
+  }
+
+  // ---- Auth Bootstrap & Gate (30-Day Local Cache Instant Boot + 401 Re-Auth) ----
+  async function bootstrapAuth({ forceNetwork = false } = {}) {
+    const authGate = document.getElementById('authGate');
+    const adminApp = document.getElementById('adminApp');
+
+    if (!forceNetwork) {
+      const cached = readAdminAuthCache();
+      if (cached && cached.user && cached.user.role === 'admin') {
+        state.currentUser = cached.user;
+        state.switchMeta = cached.switchMeta || {};
+        document.getElementById('sidebarAdminName').textContent = `${cached.user.displayName || cached.user.username}（管理员）`;
+        authGate.classList.add('hidden');
+        adminApp.classList.remove('hidden');
+        try {
+          await loadInitialData();
+          switchTab(state.activeTab);
+        } catch (err) {
+          if (err?.status !== 401) {
+            showToast(err.message || '加载后台数据失败', 'error');
+          }
+        }
+        return;
+      }
+    }
 
     try {
       const [status, me] = await Promise.all([
-        apiRequest('/api/auth/status'),
-        apiRequest('/api/auth/me'),
+        apiRequest('/api/auth/status', { skipAuthRedirect: true }),
+        apiRequest('/api/auth/me', { skipAuthRedirect: true }),
       ]);
 
       if (status.needsSetup) {
-        authGate.classList.remove('hidden');
-        adminApp.classList.add('hidden');
-        titleEl.textContent = '初始化管理员账号';
-        subEl.textContent = '首次启动 LibreTV 管理后台，请先创建首个管理员账号。创建后该引导页将自动锁定。';
-        setupForm.classList.remove('hidden');
+        clearAdminAuthCache();
+        showAdminAuthGate('setup');
         return;
       }
 
       if (!me.authenticated || !me.user) {
-        authGate.classList.remove('hidden');
-        adminApp.classList.add('hidden');
-        titleEl.textContent = '管理员登录';
-        subEl.textContent = '请输入管理员账号与密码进入集中控制台。';
-        loginForm.classList.remove('hidden');
+        clearAdminAuthCache();
+        showAdminAuthGate('login');
         return;
       }
 
       if (me.user.role !== 'admin') {
-        authGate.classList.remove('hidden');
-        adminApp.classList.add('hidden');
-        titleEl.textContent = '权限不足';
-        subEl.textContent = `当前登录用户：${me.user.displayName || me.user.username}`;
-        forbiddenNotice.classList.remove('hidden');
+        showAdminAuthGate('forbidden', `当前登录用户：${me.user.displayName || me.user.username}`);
         return;
       }
 
+      saveAdminAuthCache(me);
       state.currentUser = me.user;
       state.switchMeta = me.switchMeta || {};
       document.getElementById('sidebarAdminName').textContent = `${me.user.displayName || me.user.username}（管理员）`;
@@ -190,8 +290,7 @@
       await loadInitialData();
       switchTab(state.activeTab);
     } catch (err) {
-      titleEl.textContent = '无法连接后台服务';
-      subEl.textContent = err.message || '请检查后端服务与数据库配置。';
+      showAdminAuthGate('login', err.message || '无法连接后台服务，请检查后端服务与数据库配置。');
     }
   }
 
@@ -204,8 +303,179 @@
     state.groups = groupsRes.items || [];
     state.switchMeta = groupsRes.switchMeta || settingsRes.switchMeta || state.switchMeta;
     state.sources = sourcesRes.items || [];
+    state.allSources = sourcesRes.items || [];
+    state.availableTags = sourcesRes.availableTags || [];
     state.globalSettings = settingsRes.settings || {};
     populateGroupFilterSelect();
+    populateSourceTagFilter();
+  }
+
+  function parseTagInput(raw, fallbackToDefault = false) {
+    const rawStr = Array.isArray(raw) ? raw.join(',') : String(raw ?? '');
+    const seen = new Set();
+    const list = [];
+    for (const part of rawStr.split(/[,，;；、/|\s]+/)) {
+      const cleaned = part.trim().slice(0, 24);
+      if (!cleaned || cleaned === '*' || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      list.push(cleaned);
+    }
+    if (list.length === 0 && fallbackToDefault) {
+      return [DEFAULT_SOURCE_TAG];
+    }
+    return list;
+  }
+
+  function getCatalogSources() {
+    return state.allSources.length > 0 ? state.allSources : state.sources;
+  }
+
+  function getAvailableTagEntries(extraTags = []) {
+    const map = new Map();
+    for (const entry of state.availableTags || []) {
+      if (!entry || !entry.tag) continue;
+      map.set(entry.tag, {
+        tag: entry.tag,
+        totalCount: Number(entry.totalCount || 0),
+        enabledCount: Number(entry.enabledCount || 0),
+      });
+    }
+    if (map.size === 0) {
+      for (const src of getCatalogSources()) {
+        const tags = Array.isArray(src.tags) && src.tags.length > 0 ? src.tags : [DEFAULT_SOURCE_TAG];
+        for (const tag of tags) {
+          if (!map.has(tag)) map.set(tag, { tag, totalCount: 0, enabledCount: 0 });
+          const item = map.get(tag);
+          item.totalCount += 1;
+          if (src.enabled) item.enabledCount += 1;
+        }
+      }
+    }
+    for (const extra of extraTags || []) {
+      const t = String(extra || '').trim();
+      if (t && t !== '*' && !map.has(t)) {
+        map.set(t, { tag: t, totalCount: 0, enabledCount: 0 });
+      }
+    }
+    if (!map.has(DEFAULT_SOURCE_TAG)) {
+      map.set(DEFAULT_SOURCE_TAG, { tag: DEFAULT_SOURCE_TAG, totalCount: 0, enabledCount: 0 });
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.tag === DEFAULT_SOURCE_TAG) return -1;
+      if (b.tag === DEFAULT_SOURCE_TAG) return 1;
+      return b.totalCount - a.totalCount || a.tag.localeCompare(b.tag, 'zh-CN');
+    });
+  }
+
+  function populateSourceTagFilter() {
+    const select = document.getElementById('sourceTagFilter');
+    if (!select) return;
+    const current = state.sourceTagFilter || '';
+    const entries = getAvailableTagEntries(current ? [current] : []).filter(
+      (e) => e.totalCount > 0 || e.tag === current
+    );
+    select.innerHTML =
+      '<option value="">全部标签</option>' +
+      entries
+        .map(
+          (e) =>
+            `<option value="${escapeHtml(e.tag)}">${escapeHtml(e.tag)} (${e.totalCount})</option>`
+        )
+        .join('');
+    select.value = current;
+  }
+
+  function renderTagSuggestions(containerId, inputId) {
+    const wrap = document.getElementById(containerId);
+    const input = document.getElementById(inputId);
+    if (!wrap || !input) return;
+    const entries = getAvailableTagEntries();
+    const activeSet = new Set(parseTagInput(input.value, false));
+    wrap.innerHTML =
+      '<span class="text-[11px] text-slate-500">快捷标签：</span>' +
+      entries
+        .slice(0, 14)
+        .map((e) => {
+          const isSelected = activeSet.has(e.tag);
+          const cls = isSelected
+            ? 'border-sky-500/60 bg-sky-500/20 text-sky-200'
+            : 'border-slate-700/80 bg-slate-900/70 text-slate-300 hover:border-slate-500 hover:text-white';
+          return `<button type="button" data-quick-tag="${escapeHtml(e.tag)}" data-target-input="${escapeHtml(inputId)}" data-suggestions-box="${escapeHtml(containerId)}" class="px-2 py-0.5 rounded-sm border text-[11px] transition-colors ${cls}">${escapeHtml(e.tag)}${e.totalCount ? ` <span class="text-slate-400">${e.totalCount}</span>` : ''}</button>`;
+        })
+        .join('');
+  }
+
+  function countMatchingEnabledSourcesByTags(selectedTags, allowAdult) {
+    const tagSet = new Set(Array.isArray(selectedTags) ? selectedTags : []);
+    if (tagSet.size === 0) return 0;
+    let count = 0;
+    for (const src of getCatalogSources()) {
+      if (!src.enabled) continue;
+      if (src.isAdult && !allowAdult) continue;
+      const srcTags = Array.isArray(src.tags) && src.tags.length > 0 ? src.tags : [DEFAULT_SOURCE_TAG];
+      if (srcTags.some((t) => tagSet.has(t))) count += 1;
+    }
+    return count;
+  }
+
+  function renderTagCheckboxes(listId, previewId, selectedTags, allowAdult) {
+    const wrap = document.getElementById(listId);
+    if (!wrap) return;
+    const selectedSet = new Set(
+      (Array.isArray(selectedTags) ? selectedTags : []).filter((t) => t && t !== '*')
+    );
+    const entries = getAvailableTagEntries(Array.from(selectedSet));
+    wrap.innerHTML = entries
+      .map(
+        (entry) => `
+        <label class="flex items-center justify-between gap-2 text-xs text-slate-300 cursor-pointer bg-slate-900/70 border border-slate-800/80 rounded px-2 py-1.5 hover:border-slate-700">
+          <span class="inline-flex items-center gap-2 min-w-0">
+            <input type="checkbox" value="${escapeHtml(entry.tag)}" ${selectedSet.has(entry.tag) ? 'checked' : ''}>
+            <span class="truncate">${escapeHtml(entry.tag)}</span>
+          </span>
+          <span class="text-[11px] text-slate-500 tabular-nums shrink-0">${entry.enabledCount}/${entry.totalCount}</span>
+        </label>`
+      )
+      .join('');
+    updateTagMatchPreview(listId, previewId, allowAdult);
+  }
+
+  function updateTagMatchPreview(listId, previewId, allowAdult) {
+    const previewEl = document.getElementById(previewId);
+    if (!previewEl) return;
+    const checkedTags = Array.from(
+      document.querySelectorAll(`#${listId} input[type="checkbox"]:checked`)
+    ).map((cb) => cb.value);
+    if (checkedTags.length === 0) {
+      previewEl.textContent = '请至少勾选 1 个标签';
+      previewEl.className = 'text-amber-400 tabular-nums';
+      return;
+    }
+    const matched = countMatchingEnabledSourcesByTags(checkedTags, allowAdult);
+    previewEl.textContent = `已选 ${checkedTags.length} 个标签 · 当前自动匹配 ${matched} 个已启用数据源`;
+    previewEl.className = 'text-sky-400 tabular-nums';
+  }
+
+  function resolveUserModalEffectiveAllowAdult() {
+    const adultVal = document.getElementById('userFormAllowAdult')?.value || 'inherit';
+    if (adultVal === 'allow') return true;
+    if (adultVal === 'deny') return false;
+    const groupId = document.getElementById('userFormGroup')?.value;
+    const grp = state.groups.find((g) => g.id === groupId);
+    return Boolean(grp?.allowAdultSources);
+  }
+
+  async function refreshAllSourcesCatalog() {
+    try {
+      const data = await apiRequest('/api/admin/sources');
+      state.allSources = data.items || [];
+      if (Array.isArray(data.availableTags)) {
+        state.availableTags = data.availableTags;
+      }
+      populateSourceTagFilter();
+    } catch {
+      // ignore background refresh errors
+    }
   }
 
   function populateGroupFilterSelect() {
@@ -341,7 +611,14 @@
       if (customDel > 0) parts.push(`${customDel} 项定向自控权`);
     }
 
-    if (Array.isArray(user.customAllowedSourceIds)) {
+    if (Array.isArray(user.customAllowedSourceTags) && !user.customAllowedSourceTags.includes('*')) {
+      const tagSummary =
+        user.customAllowedSourceTags.length > 0
+          ? user.customAllowedSourceTags.slice(0, 3).join('、') +
+            (user.customAllowedSourceTags.length > 3 ? ` 等 ${user.customAllowedSourceTags.length} 个` : '')
+          : '空标签';
+      parts.push(`按标签：${tagSummary}`);
+    } else if (Array.isArray(user.customAllowedSourceIds)) {
       parts.push(user.customAllowedSourceIds.includes('*') ? '全部启用源' : `${user.customAllowedSourceIds.length} 个指定源`);
     }
     if (user.allowAdultSources !== null && user.allowAdultSources !== undefined) {
@@ -391,14 +668,20 @@
   function renderSourceCheckboxes(containerId, selectedList) {
     const wrap = document.getElementById(containerId);
     const set = new Set(Array.isArray(selectedList) ? selectedList : []);
-    wrap.innerHTML = state.sources
-      .map(
-        (src) => `
-        <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer truncate">
+    const catalog = getCatalogSources();
+    if (catalog.length === 0) {
+      wrap.innerHTML = '<div class="col-span-full text-xs text-slate-500 py-2">暂无可选数据源，请先在「数据源管理」中导入或新增</div>';
+      return;
+    }
+    wrap.innerHTML = catalog
+      .map((src) => {
+        const tags = Array.isArray(src.tags) && src.tags.length > 0 ? src.tags : [DEFAULT_SOURCE_TAG];
+        return `
+        <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer truncate" title="${escapeHtml(src.name)} [${escapeHtml(tags.join(', '))}]">
           <input type="checkbox" value="${escapeHtml(src.code)}" ${set.has(src.code) ? 'checked' : ''}>
           <span class="truncate ${src.isAdult ? 'text-rose-300' : ''}">${escapeHtml(src.name)}${src.isAdult ? ' (成人)' : ''}</span>
-        </label>`
-      )
+        </label>`;
+      })
       .join('');
   }
 
@@ -477,20 +760,38 @@
       adultSelect.value = user.allowAdultSources ? 'allow' : 'deny';
     }
 
-    // Source scope override
+    // Source scope override (inherit / tags / all / custom)
     const sourceMode = document.getElementById('userFormSourceMode');
     const customWrap = document.getElementById('userCustomSourcesWrap');
-    if (!isEdit || user.customAllowedSourceIds === null) {
-      sourceMode.value = 'inherit';
+    const customTagsWrap = document.getElementById('userCustomTagsWrap');
+    const hasCustomTags =
+      isEdit && Array.isArray(user.customAllowedSourceTags) && !user.customAllowedSourceTags.includes('*');
+    const hasCustomIds = isEdit && Array.isArray(user.customAllowedSourceIds);
+    const effectiveAllowAdult = resolveUserModalEffectiveAllowAdult();
+
+    if (hasCustomTags) {
+      sourceMode.value = 'tags';
+      customTagsWrap.classList.remove('hidden');
       customWrap.classList.add('hidden');
+      renderTagCheckboxes('userCustomTagsList', 'userTagMatchPreview', user.customAllowedSourceTags, effectiveAllowAdult);
+      renderSourceCheckboxes('userCustomSourcesWrap', []);
+    } else if (!hasCustomIds) {
+      sourceMode.value = 'inherit';
+      customTagsWrap.classList.add('hidden');
+      customWrap.classList.add('hidden');
+      renderTagCheckboxes('userCustomTagsList', 'userTagMatchPreview', [DEFAULT_SOURCE_TAG], effectiveAllowAdult);
       renderSourceCheckboxes('userCustomSourcesWrap', []);
     } else if (user.customAllowedSourceIds.includes('*')) {
       sourceMode.value = 'all';
+      customTagsWrap.classList.add('hidden');
       customWrap.classList.add('hidden');
+      renderTagCheckboxes('userCustomTagsList', 'userTagMatchPreview', [DEFAULT_SOURCE_TAG], effectiveAllowAdult);
       renderSourceCheckboxes('userCustomSourcesWrap', []);
     } else {
       sourceMode.value = 'custom';
+      customTagsWrap.classList.add('hidden');
       customWrap.classList.remove('hidden');
+      renderTagCheckboxes('userCustomTagsList', 'userTagMatchPreview', [DEFAULT_SOURCE_TAG], effectiveAllowAdult);
       renderSourceCheckboxes('userCustomSourcesWrap', user.customAllowedSourceIds);
     }
 
@@ -542,12 +843,26 @@
 
     const srcMode = document.getElementById('userFormSourceMode').value;
     let customAllowedSourceIds = null;
+    let customAllowedSourceTags = null;
     if (srcMode === 'all') {
       customAllowedSourceIds = ['*'];
+      customAllowedSourceTags = ['*'];
+    } else if (srcMode === 'tags') {
+      const selectedTags = Array.from(
+        document.querySelectorAll('#userCustomTagsList input[type="checkbox"]:checked')
+      ).map((cb) => cb.value);
+      if (selectedTags.length === 0) {
+        errorEl.textContent = '按标签自动过滤时请至少勾选一个资源标签';
+        errorEl.classList.remove('hidden');
+        return;
+      }
+      customAllowedSourceIds = ['*'];
+      customAllowedSourceTags = selectedTags;
     } else if (srcMode === 'custom') {
       customAllowedSourceIds = Array.from(
         document.querySelectorAll('#userCustomSourcesWrap input[type="checkbox"]:checked')
       ).map((cb) => cb.value);
+      customAllowedSourceTags = ['*'];
     }
 
     const payload = {
@@ -560,6 +875,7 @@
       delegatedSwitches: hasCustomDelegation ? delegatedObj : null,
       allowAdultSources,
       customAllowedSourceIds,
+      customAllowedSourceTags,
     };
     if (password) payload.password = password;
 
@@ -603,9 +919,15 @@
     const totalSwitchCount = Object.keys(state.switchMeta || {}).length;
     tbody.innerHTML = state.groups
       .map((g) => {
-        const srcText = Array.isArray(g.allowedSourceIds) && g.allowedSourceIds.includes('*')
-          ? '全部已启用数据源'
-          : `指定 ${(g.allowedSourceIds || []).length} 个数据源`;
+        let srcText = '全部已启用数据源';
+        if (Array.isArray(g.allowedSourceTags) && !g.allowedSourceTags.includes('*')) {
+          srcText =
+            g.allowedSourceTags.length > 0
+              ? `按标签：${g.allowedSourceTags.join('、')}`
+              : '按标签：未选择';
+        } else if (!Array.isArray(g.allowedSourceIds) || !g.allowedSourceIds.includes('*')) {
+          srcText = `指定 ${(g.allowedSourceIds || []).length} 个数据源`;
+        }
         const adultText = g.allowAdultSources ? ' · 允许成人源' : ' · 仅常规源';
         const delegatedList = Array.isArray(g.delegatedSwitches) ? g.delegatedSwitches : [];
         const delegatedFull = delegatedList
@@ -675,13 +997,27 @@
       })
       .join('');
 
-    const isAll = !isEdit || !Array.isArray(group.allowedSourceIds) || group.allowedSourceIds.includes('*');
+    const hasTagMode =
+      isEdit && Array.isArray(group.allowedSourceTags) && !group.allowedSourceTags.includes('*');
+    const hasCustomIds =
+      isEdit && Array.isArray(group.allowedSourceIds) && !group.allowedSourceIds.includes('*');
+    const mode = hasTagMode ? 'tags' : hasCustomIds ? 'custom' : 'all';
+    const allowAdult = isEdit ? Boolean(group.allowAdultSources) : false;
+
     document.querySelectorAll('input[name="groupSourceMode"]').forEach((r) => {
-      r.checked = r.value === (isAll ? 'all' : 'custom');
+      r.checked = r.value === mode;
     });
+    const customTagsWrap = document.getElementById('groupCustomTagsWrap');
     const customWrap = document.getElementById('groupCustomSourcesWrap');
-    customWrap.classList.toggle('hidden', isAll);
-    renderSourceCheckboxes('groupCustomSourcesWrap', isAll ? [] : group.allowedSourceIds);
+    customTagsWrap.classList.toggle('hidden', mode !== 'tags');
+    customWrap.classList.toggle('hidden', mode !== 'custom');
+    renderTagCheckboxes(
+      'groupCustomTagsList',
+      'groupTagMatchPreview',
+      hasTagMode ? group.allowedSourceTags : [DEFAULT_SOURCE_TAG],
+      allowAdult
+    );
+    renderSourceCheckboxes('groupCustomSourcesWrap', hasCustomIds ? group.allowedSourceIds : []);
 
     document.getElementById('groupFormError').classList.add('hidden');
     document.getElementById('groupModal').classList.remove('hidden');
@@ -710,10 +1046,25 @@
     );
 
     const mode = document.querySelector('input[name="groupSourceMode"]:checked')?.value || 'all';
-    const allowedSourceIds =
-      mode === 'all'
-        ? ['*']
-        : Array.from(document.querySelectorAll('#groupCustomSourcesWrap input[type="checkbox"]:checked')).map((cb) => cb.value);
+    let allowedSourceIds = ['*'];
+    let allowedSourceTags = ['*'];
+    if (mode === 'tags') {
+      const selectedTags = Array.from(
+        document.querySelectorAll('#groupCustomTagsList input[type="checkbox"]:checked')
+      ).map((cb) => cb.value);
+      if (selectedTags.length === 0) {
+        errorEl.textContent = '按标签自动过滤时请至少勾选一个资源标签';
+        errorEl.classList.remove('hidden');
+        return;
+      }
+      allowedSourceIds = ['*'];
+      allowedSourceTags = selectedTags;
+    } else if (mode === 'custom') {
+      allowedSourceIds = Array.from(
+        document.querySelectorAll('#groupCustomSourcesWrap input[type="checkbox"]:checked')
+      ).map((cb) => cb.value);
+      allowedSourceTags = ['*'];
+    }
 
     const payload = {
       name,
@@ -723,6 +1074,7 @@
       featureOverrides,
       delegatedSwitches,
       allowedSourceIds,
+      allowedSourceTags,
     };
 
     try {
@@ -747,11 +1099,19 @@
     const params = new URLSearchParams();
     if (search) params.set('search', search);
     if (state.sourceFilter && state.sourceFilter !== 'all') params.set('filter', state.sourceFilter);
+    if (state.sourceTagFilter) params.set('tag', state.sourceTagFilter);
 
     try {
       const data = await apiRequest(`/api/admin/sources?${params.toString()}`);
       state.sources = data.items || [];
+      if (Array.isArray(data.availableTags)) {
+        state.availableTags = data.availableTags;
+      }
+      if (!search && state.sourceFilter === 'all' && !state.sourceTagFilter) {
+        state.allSources = data.items || [];
+      }
       state.healthStatus = data.healthStatus || null;
+      populateSourceTagFilter();
       renderSourceHealthBanner();
       renderSourcesTable();
     } catch (err) {
@@ -783,10 +1143,159 @@
     }
   }
 
+  function setSourcesAsyncStatus(text, tone = 'syncing') {
+    const el = document.getElementById('sourcesAsyncSyncBadge');
+    if (!el) return;
+    if (sourceStatusHideTimer) {
+      clearTimeout(sourceStatusHideTimer);
+      sourceStatusHideTimer = null;
+    }
+    if (!text) {
+      el.classList.add('hidden');
+      return;
+    }
+    const toneClass =
+      tone === 'saved' ? 'text-emerald-400' : tone === 'error' ? 'text-rose-400' : 'text-sky-400';
+    el.className = `text-xs font-medium ${toneClass}`;
+    el.textContent = text;
+    if (tone === 'saved') {
+      sourceStatusHideTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+    }
+  }
+
+  function setSettingsAsyncStatus(text, tone = 'syncing') {
+    const el = document.getElementById('settingsSyncStatusBadge');
+    if (!el) return;
+    if (settingsStatusHideTimer) {
+      clearTimeout(settingsStatusHideTimer);
+      settingsStatusHideTimer = null;
+    }
+    if (!text) {
+      el.classList.add('hidden');
+      return;
+    }
+    const toneClass =
+      tone === 'saved' ? 'text-emerald-400' : tone === 'error' ? 'text-rose-400' : 'text-sky-400';
+    el.className = `text-xs font-medium whitespace-nowrap ${toneClass}`;
+    el.textContent = text;
+    if (tone === 'saved') {
+      settingsStatusHideTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+    }
+  }
+
+  function updateSourceSelectionBar() {
+    const visibleIds = new Set(state.sources.map((s) => s.id));
+    for (const id of Array.from(state.selectedSourceIds)) {
+      if (!visibleIds.has(id)) state.selectedSourceIds.delete(id);
+    }
+    const count = state.selectedSourceIds.size;
+    const bar = document.getElementById('sourceBatchSelectionBar');
+    const countEl = document.getElementById('selectedSourcesCount');
+    const selectAllCb = document.getElementById('selectAllSourcesCheckbox');
+
+    if (bar) bar.classList.toggle('hidden', count === 0);
+    if (countEl) countEl.textContent = String(count);
+    if (selectAllCb) {
+      selectAllCb.checked = state.sources.length > 0 && count === state.sources.length;
+      selectAllCb.indeterminate = count > 0 && count < state.sources.length;
+    }
+  }
+
+  function formatLatencyText(latencyMs, checkOk) {
+    if (latencyMs === null || latencyMs === undefined || !Number.isFinite(Number(latencyMs))) {
+      return '';
+    }
+    const ms = Number(latencyMs);
+    let cls = 'text-emerald-400';
+    if (checkOk === false || ms > 1200) cls = 'text-rose-400';
+    else if (ms >= 400) cls = 'text-amber-400';
+    return `<span class="font-mono tabular-nums font-semibold ${cls}">${ms} ms</span>`;
+  }
+
+  function openSourceErrorDetailModal(src, overrideResult = null) {
+    if (!src && !overrideResult) return;
+    state.detailModalSourceId = src?.id || overrideResult?.id || null;
+    const diag = overrideResult?.diagnostics || src?.lastErrorDetail || null;
+    const titleEl = document.getElementById('sourceErrorDetailTitle');
+    const bodyEl = document.getElementById('sourceErrorDetailBody');
+    if (titleEl) {
+      titleEl.textContent = `探测诊断详情：${src?.name || overrideResult?.name || ''}`;
+    }
+
+    const statusCode = overrideResult?.statusCode ?? diag?.statusCode ?? src?.lastStatusCode ?? 0;
+    const latencyMs = overrideResult?.latencyMs ?? diag?.latencyMs ?? src?.lastLatencyMs ?? null;
+    const probeUrl = overrideResult?.probeUrl || diag?.probeUrl || (src?.apiUrl ? `${src.apiUrl}?ac=list&pg=1` : '—');
+    const errorSummary = overrideResult?.error || src?.lastError || '探测失败';
+    const checkedAt = overrideResult?.checkedAt || diag?.checkedAt || src?.lastCheckedAt || null;
+
+    if (bodyEl) {
+      bodyEl.innerHTML = `
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div class="bg-slate-950/70 border border-slate-800 rounded-md p-2.5">
+            <div class="text-[11px] text-slate-400">HTTP 状态码</div>
+            <div class="mt-1 font-mono tabular-nums text-sm font-semibold ${statusCode >= 200 && statusCode < 300 ? 'text-emerald-400' : 'text-rose-400'}">${statusCode || '无响应'}</div>
+          </div>
+          <div class="bg-slate-950/70 border border-slate-800 rounded-md p-2.5">
+            <div class="text-[11px] text-slate-400">响应延迟</div>
+            <div class="mt-1 font-mono tabular-nums text-sm font-semibold text-slate-100">${latencyMs !== null ? `${latencyMs} ms` : '—'}</div>
+          </div>
+          <div class="bg-slate-950/70 border border-slate-800 rounded-md p-2.5">
+            <div class="text-[11px] text-slate-400">服务端标识</div>
+            <div class="mt-1 font-mono text-xs text-slate-200 truncate" title="${escapeHtml(diag?.server || '—')}">${escapeHtml(diag?.server || '—')}</div>
+          </div>
+          <div class="bg-slate-950/70 border border-slate-800 rounded-md p-2.5">
+            <div class="text-[11px] text-slate-400">检测时间</div>
+            <div class="mt-1 font-mono tabular-nums text-xs text-slate-200">${escapeHtml(formatTime(checkedAt))}</div>
+          </div>
+        </div>
+
+        <div class="bg-rose-950/30 border border-rose-500/30 rounded-md p-3 space-y-1">
+          <div class="text-rose-300 font-semibold">错误摘要：${escapeHtml(errorSummary)}</div>
+          ${diag?.hint ? `<div class="text-slate-200 leading-relaxed">${escapeHtml(diag.hint)}</div>` : ''}
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="text-slate-400 font-medium">实际探测 URL</div>
+          <div class="font-mono text-[11px] bg-slate-950/80 border border-slate-800 rounded p-2 break-all text-sky-300">${escapeHtml(probeUrl)}</div>
+        </div>
+
+        ${diag?.cfMitigated || diag?.cfRay || diag?.contentType ? `
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+            <div class="bg-slate-950/60 border border-slate-800 rounded p-2">
+              <span class="text-slate-400">CF-Mitigated：</span>
+              <span class="font-mono text-amber-300">${escapeHtml(diag.cfMitigated || '—')}</span>
+            </div>
+            <div class="bg-slate-950/60 border border-slate-800 rounded p-2">
+              <span class="text-slate-400">CF-Ray：</span>
+              <span class="font-mono text-slate-200">${escapeHtml(diag.cfRay || '—')}</span>
+            </div>
+            <div class="bg-slate-950/60 border border-slate-800 rounded p-2 truncate" title="${escapeHtml(diag.contentType || '—')}">
+              <span class="text-slate-400">Content-Type：</span>
+              <span class="font-mono text-slate-200">${escapeHtml(diag.contentType || '—')}</span>
+            </div>
+          </div>` : ''}
+
+        <div class="space-y-1.5">
+          <div class="text-slate-400 font-medium">上游响应内容摘要</div>
+          <pre class="font-mono text-[11px] bg-slate-950/80 border border-slate-800 rounded p-2.5 whitespace-pre-wrap break-all text-slate-300 max-h-40 overflow-y-auto">${escapeHtml(diag?.responseSnippet || '（上游未返回可读响应体或为网络层连接异常）')}</pre>
+        </div>
+      `;
+    }
+
+    document.getElementById('sourceErrorDetailModal')?.classList.remove('hidden');
+  }
+
   function renderSourcesTable() {
     const tbody = document.getElementById('sourcesTableBody');
     if (state.sources.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="7" class="text-center text-slate-500 py-8">未找到匹配的数据源</td></tr>';
+      const hasQuery =
+        Boolean(document.getElementById('sourceSearchInput')?.value.trim()) ||
+        state.sourceFilter !== 'all' ||
+        Boolean(state.sourceTagFilter);
+      tbody.innerHTML = hasQuery
+        ? '<tr><td colspan="8" class="text-center text-slate-500 py-8">未找到匹配的数据源</td></tr>'
+        : '<tr><td colspan="8" class="text-center text-slate-400 py-8">暂未配置数据源，请点击右上角「批量导入」上传 <code class="text-sky-300">sources.example.json</code> 或点击「新增数据源」手动添加</td></tr>';
+      updateSourceSelectionBar();
       return;
     }
 
@@ -794,33 +1303,61 @@
 
     tbody.innerHTML = state.sources
       .map((src) => {
+        const latencyBadge = formatLatencyText(src.lastLatencyMs, src.lastCheckOk);
+        const statusTag = src.lastStatusCode ? `<span class="font-mono tabular-nums text-[11px] text-slate-400">HTTP ${src.lastStatusCode}</span>` : '';
+        const checkedAtText = src.lastCheckedAt ? `<span class="text-[11px] text-dim tabular-nums">${escapeHtml(formatTime(src.lastCheckedAt))}</span>` : '';
+        const tags = Array.isArray(src.tags) && src.tags.length > 0 ? src.tags : [DEFAULT_SOURCE_TAG];
+        const tagsHtml = tags
+          .map(
+            (t) =>
+              `<button type="button" data-filter-tag="${escapeHtml(t)}" class="px-1.5 py-0.5 rounded-sm border border-slate-700/80 bg-slate-800/70 text-[11px] text-slate-300 hover:border-sky-500/60 hover:text-sky-200 transition-colors" title="点击按标签“${escapeHtml(t)}”筛选">${escapeHtml(t)}</button>`
+          )
+          .join('');
+
         let checkHtml = '<span class="text-dim">未检测</span>';
         if (src.isAutoDisabled) {
           const untilText = src.autoDisabledUntil ? formatTime(src.autoDisabledUntil) : '—';
           checkHtml = `
-            <div class="text-danger font-medium" title="${escapeHtml(src.lastError || '连续检测失败')}">
-              自动禁用（失败 ${src.consecutiveFailures}/${threshold}）
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="text-danger font-medium">自动禁用 (${src.consecutiveFailures}/${threshold})</span>
+              ${latencyBadge}
+              <button type="button" class="btn-text text-[11px] text-sky-400 underline" data-inspect-source-error="${escapeHtml(src.id)}">查看详情</button>
             </div>
-            <div class="text-[11px] text-dim tabular-nums">解禁时间 ${escapeHtml(untilText)}</div>`;
+            <div class="text-[11px] text-dim tabular-nums mt-0.5">${escapeHtml(src.lastError || '连续失败')} · 解禁 ${escapeHtml(untilText)}</div>`;
         } else if (src.lastCheckOk === true) {
           checkHtml = `
-            <div class="text-ok">正常</div>
-            ${src.lastCheckedAt ? `<div class="text-[11px] text-dim tabular-nums">${escapeHtml(formatTime(src.lastCheckedAt))}</div>` : ''}`;
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-ok font-medium">正常</span>
+              ${latencyBadge}
+              ${statusTag}
+            </div>
+            ${checkedAtText ? `<div class="mt-0.5">${checkedAtText}</div>` : ''}`;
         } else if (src.lastCheckOk === false) {
           checkHtml = `
-            <div class="text-warn font-medium" title="${escapeHtml(src.lastError || '')}">异常（失败 ${src.consecutiveFailures}/${threshold}）</div>
-            ${src.lastError ? `<div class="text-[11px] text-dim max-w-[160px] truncate" title="${escapeHtml(src.lastError)}">${escapeHtml(src.lastError)}</div>` : ''}`;
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="text-warn font-medium">失败 (${src.consecutiveFailures}/${threshold})</span>
+              ${latencyBadge}
+              <button type="button" class="btn-text text-[11px] text-sky-400 underline" data-inspect-source-error="${escapeHtml(src.id)}">查看详情</button>
+            </div>
+            <div class="text-[11px] text-dim max-w-[220px] truncate mt-0.5" title="${escapeHtml(src.lastError || '')}">${escapeHtml(src.lastError || '连通异常')}</div>`;
         }
 
+        const isSelected = state.selectedSourceIds.has(src.id);
         return `
-          <tr>
+          <tr data-source-row="${escapeHtml(src.id)}">
+            <td class="text-center">
+              <input type="checkbox" data-select-source="${escapeHtml(src.id)}" ${isSelected ? 'checked' : ''} aria-label="选择 ${escapeHtml(src.name)}">
+            </td>
             <td>
               <div class="font-medium text-slate-100">${escapeHtml(src.name)}</div>
               <div class="text-xs text-dim tabular-nums">${escapeHtml(src.code)}${src.isBuiltin ? ' · 内置' : ' · 自定义'}</div>
             </td>
-            <td class="text-xs ${src.isAdult ? 'text-danger' : 'text-muted-soft'}">${src.isAdult ? '成人源' : '普通源'}</td>
-            <td class="text-xs text-muted-soft tabular-nums max-w-[260px] truncate" title="${escapeHtml(src.apiUrl)}">${escapeHtml(src.apiUrl)}</td>
-            <td class="num-col text-muted-soft">${src.sortOrder}</td>
+            <td class="max-w-[210px]">
+              <div class="text-xs ${src.isAdult ? 'text-danger' : 'text-muted-soft'} whitespace-nowrap">${src.isAdult ? '成人源' : '普通源'}</div>
+              <div class="mt-1 flex flex-wrap gap-1">${tagsHtml}</div>
+            </td>
+            <td class="text-xs text-muted-soft font-mono max-w-[240px] truncate" title="${escapeHtml(src.apiUrl)}">${escapeHtml(src.apiUrl)}</td>
+            <td class="num-col text-muted-soft tabular-nums">${src.sortOrder}</td>
             <td class="text-xs">${checkHtml}</td>
             <td>
               <label class="toggle-switch" aria-label="切换 ${escapeHtml(src.name)} 启用状态">
@@ -831,13 +1368,65 @@
             </td>
             <td class="text-right whitespace-nowrap">
               ${src.isAutoDisabled ? `<button type="button" class="btn-text text-ok" data-restore-source="${escapeHtml(src.id)}">解除禁用</button>` : ''}
-              <button type="button" class="btn-text" data-test-source="${escapeHtml(src.id)}">测速</button>
+              <button type="button" class="btn-text" data-test-source="${escapeHtml(src.id)}">测试</button>
               <button type="button" class="btn-text" data-edit-source="${escapeHtml(src.id)}">编辑</button>
               <button type="button" class="btn-danger-ghost" data-delete-source="${escapeHtml(src.id)}">删除</button>
             </td>
           </tr>`;
       })
       .join('');
+
+    updateSourceSelectionBar();
+  }
+
+  function queueSourceStateToggle(sourceId, enabled) {
+    // Immediate optimistic update in memory
+    const src = state.sources.find((s) => s.id === sourceId);
+    if (src) {
+      src.enabled = enabled;
+      if (enabled) {
+        src.isAutoDisabled = false;
+        src.autoDisabledUntil = null;
+        src.consecutiveFailures = 0;
+      }
+    }
+    pendingSourceStateMap.set(sourceId, enabled);
+    setSourcesAsyncStatus(`待同步 ${pendingSourceStateMap.size} 项状态变更...`, 'syncing');
+
+    if (pendingSourceStateTimer) clearTimeout(pendingSourceStateTimer);
+    pendingSourceStateTimer = setTimeout(() => {
+      pendingSourceStateTimer = null;
+      flushPendingSourceStateChanges();
+    }, ASYNC_SYNC_DEBOUNCE_MS);
+  }
+
+  async function flushPendingSourceStateChanges({ keepalive = false } = {}) {
+    if (pendingSourceStateMap.size === 0) return;
+    const changes = Array.from(pendingSourceStateMap.entries()).map(([id, enabled]) => ({ id, enabled }));
+    pendingSourceStateMap.clear();
+    setSourcesAsyncStatus(`正在同步 ${changes.length} 项更改...`, 'syncing');
+
+    try {
+      const res = await apiRequest('/api/admin/sources/batch', {
+        method: 'POST',
+        body: { action: 'patch_states', changes },
+        keepalive,
+      });
+      if (!keepalive && Array.isArray(res.items)) {
+        // Re-apply only if filter is 'all', otherwise keep current filtered view updated in-place
+        if (state.sourceFilter === 'all' && !document.getElementById('sourceSearchInput')?.value.trim()) {
+          state.sources = res.items;
+          renderSourcesTable();
+        }
+      }
+      setSourcesAsyncStatus(`已同步 ${changes.length} 项更改`, 'saved');
+    } catch (err) {
+      setSourcesAsyncStatus('同步失败', 'error');
+      if (!keepalive) {
+        showToast(err.message || '同步数据源状态失败', 'error');
+        loadSources();
+      }
+    }
   }
 
   function openSourceModal(src = null) {
@@ -850,6 +1439,13 @@
     codeInput.disabled = isEdit;
     document.getElementById('sourceFormApiUrl').value = isEdit ? src.apiUrl : '';
     document.getElementById('sourceFormDetailUrl').value = isEdit ? (src.detailUrl || '') : '';
+    const tagsInput = document.getElementById('sourceFormTags');
+    if (tagsInput) {
+      const currentTags =
+        isEdit && Array.isArray(src.tags) && src.tags.length > 0 ? src.tags : [DEFAULT_SOURCE_TAG];
+      tagsInput.value = currentTags.join(', ');
+    }
+    renderTagSuggestions('sourceFormTagSuggestions', 'sourceFormTags');
     document.getElementById('sourceFormSortOrder').value = isEdit ? src.sortOrder : 100;
     document.getElementById('sourceFormEnabled').checked = isEdit ? Boolean(src.enabled) : true;
     document.getElementById('sourceFormIsAdult').checked = isEdit ? Boolean(src.isAdult) : false;
@@ -868,6 +1464,7 @@
       code: document.getElementById('sourceFormCode').value.trim(),
       apiUrl: document.getElementById('sourceFormApiUrl').value.trim(),
       detailUrl: document.getElementById('sourceFormDetailUrl').value.trim(),
+      tags: parseTagInput(document.getElementById('sourceFormTags')?.value, true),
       sortOrder: Number.parseInt(document.getElementById('sourceFormSortOrder').value, 10) || 100,
       enabled: document.getElementById('sourceFormEnabled').checked,
       isAdult: document.getElementById('sourceFormIsAdult').checked,
@@ -883,6 +1480,9 @@
       }
       document.getElementById('sourceModal').classList.add('hidden');
       await loadSources();
+      if (state.sourceFilter !== 'all' || state.sourceTagFilter || document.getElementById('sourceSearchInput')?.value.trim()) {
+        refreshAllSourcesCatalog();
+      }
     } catch (err) {
       errorEl.textContent = err.message;
       errorEl.classList.remove('hidden');
@@ -911,7 +1511,7 @@
     const hcEnabled = document.getElementById('settingAutoHealthCheckEnabled');
     if (hcEnabled) hcEnabled.checked = s.autoHealthCheckEnabled !== false;
     const hcInterval = document.getElementById('settingHealthCheckIntervalMinutes');
-    if (hcInterval) hcInterval.value = s.healthCheckIntervalMinutes ?? 30;
+    if (hcInterval) hcInterval.value = s.healthCheckIntervalMinutes ?? 5;
     const hcThreshold = document.getElementById('settingHealthCheckFailureThreshold');
     if (hcThreshold) hcThreshold.value = s.healthCheckFailureThreshold ?? 3;
     const hcDisableHours = document.getElementById('settingHealthCheckDisableHours');
@@ -948,8 +1548,7 @@
       .join('');
   }
 
-  async function saveGlobalSettings(e) {
-    e.preventDefault();
+  function collectGlobalSettingsPatch() {
     const patch = {
       siteName: document.getElementById('settingSiteName').value.trim() || 'LibreTV',
       siteDescription: document.getElementById('settingSiteDescription').value.trim(),
@@ -957,7 +1556,7 @@
       searchLogRetentionDays: Number.parseInt(document.getElementById('settingSearchRetentionDays').value, 10) || 7,
       autoHealthCheckEnabled: document.getElementById('settingAutoHealthCheckEnabled')?.checked !== false,
       healthCheckIntervalMinutes:
-        Number.parseInt(document.getElementById('settingHealthCheckIntervalMinutes')?.value, 10) || 30,
+        Number.parseInt(document.getElementById('settingHealthCheckIntervalMinutes')?.value, 10) || 5,
       healthCheckFailureThreshold:
         Number.parseInt(document.getElementById('settingHealthCheckFailureThreshold')?.value, 10) || 3,
       healthCheckDisableHours:
@@ -970,14 +1569,46 @@
     document.querySelectorAll('[data-global-switch]').forEach((cb) => {
       patch[cb.dataset.globalSwitch] = cb.checked;
     });
+    return patch;
+  }
 
+  function queueGlobalSettingsSync() {
+    setSettingsAsyncStatus('待同步...', 'syncing');
+    if (pendingSettingsTimer) clearTimeout(pendingSettingsTimer);
+    pendingSettingsTimer = setTimeout(() => {
+      pendingSettingsTimer = null;
+      flushGlobalSettingsSync({ silentToast: true });
+    }, ASYNC_SYNC_DEBOUNCE_MS);
+  }
+
+  async function flushGlobalSettingsSync({ silentToast = true, keepalive = false } = {}) {
+    const patch = collectGlobalSettingsPatch();
+    state.globalSettings = { ...(state.globalSettings || {}), ...patch };
+    setSettingsAsyncStatus('正在后台同步...', 'syncing');
     try {
-      const data = await apiRequest('/api/admin/settings', { method: 'PUT', body: patch });
-      state.globalSettings = data.settings;
-      showToast('全局设置、巡检策略与保留配置已保存', 'success');
+      const data = await apiRequest('/api/admin/settings', { method: 'PUT', body: patch, keepalive });
+      if (!keepalive && data?.settings) {
+        state.globalSettings = data.settings;
+      }
+      setSettingsAsyncStatus('已自动同步', 'saved');
+      if (!silentToast) {
+        showToast('全局设置、巡检策略与保留配置已保存', 'success');
+      }
     } catch (err) {
-      showToast(err.message, 'error');
+      setSettingsAsyncStatus('同步失败', 'error');
+      if (!keepalive) {
+        showToast(err.message, 'error');
+      }
     }
+  }
+
+  async function saveGlobalSettings(e) {
+    e.preventDefault();
+    if (pendingSettingsTimer) {
+      clearTimeout(pendingSettingsTimer);
+      pendingSettingsTimer = null;
+    }
+    await flushGlobalSettingsSync({ silentToast: false });
   }
 
   // ---- Tab 6: Watch History & Search Logs ----
@@ -1153,9 +1784,10 @@
         await apiRequest('/api/auth/setup', {
           method: 'POST',
           body: { username, displayName: displayName || username, password },
+          skipAuthRedirect: true,
         });
         showToast('管理员账号初始化成功', 'success');
-        await bootstrapAuth();
+        await bootstrapAuth({ forceNetwork: true });
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove('hidden');
@@ -1180,8 +1812,9 @@
         await apiRequest('/api/auth/login', {
           method: 'POST',
           body: { username, password },
+          skipAuthRedirect: true,
         });
-        await bootstrapAuth();
+        await bootstrapAuth({ forceNetwork: true });
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove('hidden');
@@ -1190,9 +1823,10 @@
 
     // Logout & switch account
     async function doLogout() {
-      await apiRequest('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+      clearAdminAuthCache();
+      await apiRequest('/api/auth/logout', { method: 'POST', body: {}, skipAuthRedirect: true }).catch(() => {});
       state.currentUser = null;
-      await bootstrapAuth();
+      await bootstrapAuth({ forceNetwork: true });
     }
     document.getElementById('sidebarLogoutBtn').addEventListener('click', doLogout);
     document.getElementById('switchAccountBtn').addEventListener('click', doLogout);
@@ -1237,7 +1871,24 @@
       if (e.key === 'Enter') loadUsers();
     });
     document.getElementById('userFormSourceMode').addEventListener('change', (e) => {
+      document.getElementById('userCustomTagsWrap').classList.toggle('hidden', e.target.value !== 'tags');
       document.getElementById('userCustomSourcesWrap').classList.toggle('hidden', e.target.value !== 'custom');
+      if (e.target.value === 'tags') {
+        updateTagMatchPreview('userCustomTagsList', 'userTagMatchPreview', resolveUserModalEffectiveAllowAdult());
+      }
+    });
+    document.getElementById('userCustomTagsList')?.addEventListener('change', () => {
+      updateTagMatchPreview('userCustomTagsList', 'userTagMatchPreview', resolveUserModalEffectiveAllowAdult());
+    });
+    document.getElementById('userFormAllowAdult')?.addEventListener('change', () => {
+      if (document.getElementById('userFormSourceMode')?.value === 'tags') {
+        updateTagMatchPreview('userCustomTagsList', 'userTagMatchPreview', resolveUserModalEffectiveAllowAdult());
+      }
+    });
+    document.getElementById('userFormGroup')?.addEventListener('change', () => {
+      if (document.getElementById('userFormSourceMode')?.value === 'tags') {
+        updateTagMatchPreview('userCustomTagsList', 'userTagMatchPreview', resolveUserModalEffectiveAllowAdult());
+      }
     });
     document.getElementById('userForm').addEventListener('submit', submitUserForm);
 
@@ -1285,8 +1936,32 @@
     document.querySelectorAll('input[name="groupSourceMode"]').forEach((r) => {
       r.addEventListener('change', () => {
         const mode = document.querySelector('input[name="groupSourceMode"]:checked')?.value;
+        document.getElementById('groupCustomTagsWrap').classList.toggle('hidden', mode !== 'tags');
         document.getElementById('groupCustomSourcesWrap').classList.toggle('hidden', mode !== 'custom');
+        if (mode === 'tags') {
+          updateTagMatchPreview(
+            'groupCustomTagsList',
+            'groupTagMatchPreview',
+            Boolean(document.getElementById('groupFormAllowAdult')?.checked)
+          );
+        }
       });
+    });
+    document.getElementById('groupCustomTagsList')?.addEventListener('change', () => {
+      updateTagMatchPreview(
+        'groupCustomTagsList',
+        'groupTagMatchPreview',
+        Boolean(document.getElementById('groupFormAllowAdult')?.checked)
+      );
+    });
+    document.getElementById('groupFormAllowAdult')?.addEventListener('change', () => {
+      if (document.querySelector('input[name="groupSourceMode"]:checked')?.value === 'tags') {
+        updateTagMatchPreview(
+          'groupCustomTagsList',
+          'groupTagMatchPreview',
+          Boolean(document.getElementById('groupFormAllowAdult')?.checked)
+        );
+      }
     });
     document.getElementById('groupForm').addEventListener('submit', submitGroupForm);
 
@@ -1315,6 +1990,28 @@
     document.getElementById('openCreateSourceBtn').addEventListener('click', () => openSourceModal(null));
     document.getElementById('sourceForm').addEventListener('submit', submitSourceForm);
 
+    // Quick-tag suggestion toggle (used by source modal & batch-set-tags modal)
+    document.addEventListener('click', (e) => {
+      const tagBtn = e.target.closest('[data-quick-tag]');
+      if (!tagBtn) return;
+      const tag = tagBtn.dataset.quickTag;
+      const inputId = tagBtn.dataset.targetInput;
+      const boxId = tagBtn.dataset.suggestionsBox;
+      const input = document.getElementById(inputId);
+      if (!input || !tag) return;
+      const current = parseTagInput(input.value, false);
+      const next = current.includes(tag) ? current.filter((t) => t !== tag) : [...current, tag];
+      input.value = next.join(', ');
+      renderTagSuggestions(boxId, inputId);
+    });
+
+    document.getElementById('sourceFormTags')?.addEventListener('input', () => {
+      renderTagSuggestions('sourceFormTagSuggestions', 'sourceFormTags');
+    });
+    document.getElementById('batchSetTagsInput')?.addEventListener('input', () => {
+      renderTagSuggestions('batchSetTagsSuggestions', 'batchSetTagsInput');
+    });
+
     document.querySelectorAll('[data-source-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.sourceFilter = btn.dataset.sourceFilter;
@@ -1325,24 +2022,213 @@
       });
     });
 
+    document.getElementById('sourceTagFilter')?.addEventListener('change', (e) => {
+      state.sourceTagFilter = e.target.value || '';
+      loadSources();
+    });
+
     document.getElementById('sourceSearchInput').addEventListener('input', () => {
       clearTimeout(window._srcSearchTimer);
       window._srcSearchTimer = setTimeout(loadSources, 200);
     });
 
-    async function runBatchSource(action, label) {
+    async function runBatchSource(action, label, extraBody = {}) {
       try {
-        await apiRequest('/api/admin/sources/batch', { method: 'POST', body: { action } });
+        await apiRequest('/api/admin/sources/batch', { method: 'POST', body: { action, ...extraBody } });
         showToast(`已执行：${label}`, 'success');
-        loadSources();
+        if (action === 'delete_selected') {
+          state.selectedSourceIds.clear();
+        }
+        await loadSources();
+        if (state.sourceFilter !== 'all' || state.sourceTagFilter || document.getElementById('sourceSearchInput')?.value.trim()) {
+          refreshAllSourcesCatalog();
+        }
       } catch (err) {
         showToast(err.message, 'error');
       }
     }
+
+    async function exportSourcesJson(selectedIds = null) {
+      try {
+        const qs =
+          Array.isArray(selectedIds) && selectedIds.length > 0
+            ? `?ids=${encodeURIComponent(selectedIds.join(','))}`
+            : '';
+        const data = await apiRequest(`/api/admin/sources/export${qs}`);
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `LibreTV-Sources_${selectedIds ? 'selected_' : ''}${Date.now()}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast(`已导出 ${data.count ?? 0} 个数据源`, 'success');
+      } catch (err) {
+        showToast(err.message || '导出失败', 'error');
+      }
+    }
+
+    function updateImportPreviewHint() {
+      const textarea = document.getElementById('sourceImportTextarea');
+      const countEl = document.getElementById('importPreviewCount');
+      if (!textarea || !countEl) return;
+      const raw = textarea.value.trim();
+      if (!raw) {
+        countEl.textContent = '待输入';
+        return;
+      }
+      if (raw.startsWith('[') || raw.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(raw);
+          const count = Array.isArray(parsed)
+            ? parsed.length
+            : Array.isArray(parsed?.sources)
+              ? parsed.sources.length
+              : Array.isArray(parsed?.items)
+                ? parsed.items.length
+                : Object.keys(parsed || {}).length;
+          countEl.textContent = `JSON 有效 · 预计 ${count} 条`;
+        } catch {
+          countEl.textContent = 'JSON 格式待修正';
+        }
+        return;
+      }
+      const lines = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#') && !l.startsWith('//'));
+      countEl.textContent = `文本模式 · 共 ${lines.length} 行`;
+    }
+
+    function switchImportModalTab(tab) {
+      state.importTab = tab === 'json' ? 'json' : 'text';
+      document.querySelectorAll('[data-import-tab]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.importTab === state.importTab);
+      });
+      const fileWrap = document.getElementById('importJsonFileWrap');
+      const hintEl = document.getElementById('importFormatHintText');
+      const textarea = document.getElementById('sourceImportTextarea');
+      if (fileWrap) fileWrap.classList.toggle('hidden', state.importTab !== 'json');
+      if (state.importTab === 'json') {
+        if (hintEl) {
+          hintEl.innerHTML =
+            '支持上传 <code class="text-sky-300">.json</code> 文件（例如 <code class="text-sky-300">sources.example.json</code>）或粘贴 JSON 数组 / <code class="text-sky-300">{ "sources": [...] }</code> / 旧版 <code class="text-sky-300">API_SITES</code>；条目未配置 <code class="text-sky-300">tags</code> 时自动使用下方默认标签。';
+        }
+        if (textarea) {
+          textarea.placeholder =
+            '[\n  { "name": "示例资源站", "code": "demo", "apiUrl": "https://api.example.com/api.php/provide/vod", "isAdult": false, "tags": ["影视", "常规"] }\n]';
+        }
+      } else {
+        if (hintEl) {
+          hintEl.innerHTML =
+            '每行一条数据源，支持格式：<code class="text-sky-300">名称,API地址,标签1/标签2</code>、<code class="text-sky-300">名称|API地址|成人|标签1/标签2</code> 或直接每行粘贴 <code class="text-sky-300">https://...</code>（未配置标签时自动使用下方默认标签）。';
+        }
+        if (textarea) {
+          textarea.placeholder =
+            '示例：\n示例资源A,https://api-a.example.com/api.php/provide/vod,影视/常规\n示例资源B|https://api-b.example.com/api.php/provide/vod|常规|短剧\nhttps://api-c.example.com/api.php/provide/vod';
+        }
+      }
+      updateImportPreviewHint();
+    }
+
+    document.getElementById('openImportSourcesBtn')?.addEventListener('click', () => {
+      document.getElementById('sourceImportError')?.classList.add('hidden');
+      document.getElementById('sourceImportResultBox')?.classList.add('hidden');
+      const defTagsInput = document.getElementById('sourceImportDefaultTags');
+      if (defTagsInput && !defTagsInput.value.trim()) {
+        defTagsInput.value = DEFAULT_SOURCE_TAG;
+      }
+      switchImportModalTab('text');
+      document.getElementById('sourceImportModal')?.classList.remove('hidden');
+    });
+
+    document.querySelectorAll('[data-import-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchImportModalTab(btn.dataset.importTab));
+    });
+
+    document.getElementById('sourceImportTextarea')?.addEventListener('input', updateImportPreviewHint);
+
+    document.getElementById('importSourcesJsonFile')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const textarea = document.getElementById('sourceImportTextarea');
+        if (textarea) {
+          textarea.value = text;
+          updateImportPreviewHint();
+        }
+      } catch (err) {
+        showToast(`读取文件失败：${err.message}`, 'error');
+      }
+    });
+
+    document.getElementById('sourceImportForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('sourceImportError');
+      const resBox = document.getElementById('sourceImportResultBox');
+      const submitBtn = document.getElementById('sourceImportSubmitBtn');
+      errEl?.classList.add('hidden');
+      resBox?.classList.add('hidden');
+
+      const rawText = document.getElementById('sourceImportTextarea')?.value.trim() || '';
+      if (!rawText) {
+        if (errEl) {
+          errEl.textContent = '请先粘贴导入内容或选择 JSON 文件';
+          errEl.classList.remove('hidden');
+        }
+        return;
+      }
+      const conflictMode = document.querySelector('input[name="importConflictMode"]:checked')?.value || 'skip';
+      const defaultTags = parseTagInput(document.getElementById('sourceImportDefaultTags')?.value, true);
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = '导入中...';
+      }
+      try {
+        const res = await apiRequest('/api/admin/sources/import', {
+          method: 'POST',
+          body: { rawText, conflictMode, defaultTags },
+        });
+        if (resBox) {
+          const errListHtml =
+            Array.isArray(res.errors) && res.errors.length > 0
+              ? `<div class="text-amber-300 mt-1.5">解析跳过/错误详情：</div><ul class="list-disc pl-4 text-slate-400 space-y-0.5 max-h-24 overflow-y-auto">${res.errors.map((m) => `<li>${escapeHtml(m)}</li>`).join('')}</ul>`
+              : '';
+          const appliedDefaultText = Array.isArray(res.defaultTags) ? res.defaultTags.join('、') : DEFAULT_SOURCE_TAG;
+          resBox.innerHTML = `
+            <div class="text-emerald-400 font-medium">导入完成：新增 ${res.created} 个 · 更新 ${res.updated} 个 · 跳过重复 ${res.skipped} 个${res.failed ? ` · 无效 ${res.failed} 条` : ''}</div>
+            <div class="text-slate-400">未配置标签条目已自动赋予默认标签：<span class="text-slate-200">${escapeHtml(appliedDefaultText)}</span></div>
+            ${errListHtml}`;
+          resBox.classList.remove('hidden');
+        }
+        showToast(`批量导入完成：新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}`, 'success');
+        await loadSources();
+        if (state.sourceFilter !== 'all' || state.sourceTagFilter || document.getElementById('sourceSearchInput')?.value.trim()) {
+          refreshAllSourcesCatalog();
+        }
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message || '导入失败';
+          errEl.classList.remove('hidden');
+        }
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = '开始导入';
+        }
+      }
+    });
+
+    document.getElementById('exportSourcesBtn')?.addEventListener('click', () => exportSourcesJson(null));
+
     document.getElementById('runHealthCheckAllBtn').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       const originalText = btn.textContent;
-      btn.textContent = '全量巡检中...';
+      btn.textContent = '全量测速中...';
       btn.disabled = true;
       try {
         const res = await apiRequest('/api/admin/sources/health-check', { method: 'POST', body: {} });
@@ -1364,25 +2250,161 @@
     document.getElementById('batchEnableAllBtn').addEventListener('click', () => runBatchSource('enable_all', '全部启用'));
     document.getElementById('batchDisableAllBtn').addEventListener('click', () => runBatchSource('disable_all', '全部停用'));
 
-    document.getElementById('sourcesTableBody').addEventListener('change', async (e) => {
-      const toggle = e.target.closest('[data-toggle-source]');
-      if (!toggle) return;
-      const sourceId = toggle.dataset.toggleSource;
+    // Multi-select batch controls
+    document.getElementById('selectAllSourcesCheckbox')?.addEventListener('change', (e) => {
+      if (e.target.checked) {
+        state.sources.forEach((s) => state.selectedSourceIds.add(s.id));
+      } else {
+        state.selectedSourceIds.clear();
+      }
+      document.querySelectorAll('[data-select-source]').forEach((cb) => {
+        cb.checked = e.target.checked;
+      });
+      updateSourceSelectionBar();
+    });
+
+    document.getElementById('clearSourceSelectionBtn')?.addEventListener('click', () => {
+      state.selectedSourceIds.clear();
+      document.querySelectorAll('[data-select-source]').forEach((cb) => {
+        cb.checked = false;
+      });
+      updateSourceSelectionBar();
+    });
+
+    document.getElementById('batchEnableSelectedBtn')?.addEventListener('click', () => {
+      const ids = Array.from(state.selectedSourceIds);
+      if (ids.length) runBatchSource('enable_selected', `批量启用 ${ids.length} 个数据源`, { ids });
+    });
+
+    document.getElementById('batchDisableSelectedBtn')?.addEventListener('click', () => {
+      const ids = Array.from(state.selectedSourceIds);
+      if (ids.length) runBatchSource('disable_selected', `批量禁用 ${ids.length} 个数据源`, { ids });
+    });
+
+    document.getElementById('batchSetTagsSelectedBtn')?.addEventListener('click', () => {
+      const ids = Array.from(state.selectedSourceIds);
+      if (!ids.length) return;
+      const desc = document.getElementById('batchSetTagsDesc');
+      if (desc) desc.textContent = `将为已勾选的 ${ids.length} 个数据源统一替换为以下标签：`;
+      const input = document.getElementById('batchSetTagsInput');
+      if (input) input.value = '';
+      renderTagSuggestions('batchSetTagsSuggestions', 'batchSetTagsInput');
+      document.getElementById('batchSetTagsModal')?.classList.remove('hidden');
+    });
+
+    document.getElementById('batchSetTagsForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const ids = Array.from(state.selectedSourceIds);
+      if (!ids.length) return;
+      const tags = parseTagInput(document.getElementById('batchSetTagsInput')?.value, true);
+      document.getElementById('batchSetTagsModal')?.classList.add('hidden');
+      await runBatchSource('set_tags_selected', `为 ${ids.length} 个数据源设置标签（${tags.join('、')}）`, {
+        ids,
+        tags,
+      });
+    });
+
+    document.getElementById('batchExportSelectedBtn')?.addEventListener('click', () => {
+      const ids = Array.from(state.selectedSourceIds);
+      if (ids.length) exportSourcesJson(ids);
+    });
+
+    document.getElementById('batchTestSelectedBtn')?.addEventListener('click', async (e) => {
+      const ids = Array.from(state.selectedSourceIds);
+      if (!ids.length) return;
+      const btn = e.currentTarget;
+      const orig = btn.textContent;
+      btn.textContent = '批量测速中...';
+      btn.disabled = true;
       try {
-        await apiRequest(`/api/admin/sources/${encodeURIComponent(sourceId)}`, {
-          method: 'PUT',
-          body: { enabled: toggle.checked, resetHealth: toggle.checked },
-        });
-        const src = state.sources.find((s) => s.id === sourceId);
-        showToast(`${src?.name || '数据源'} 已${toggle.checked ? '启用' : '停用'}`, 'success');
+        const res = await apiRequest('/api/admin/sources/batch-test', { method: 'POST', body: { ids } });
+        showToast(`批量测速完成：共 ${res.checked} 个，正常 ${res.passed}，失败 ${res.failed}`, res.failed ? 'warning' : 'success');
         await loadSources();
       } catch (err) {
-        toggle.checked = !toggle.checked;
-        showToast(err.message, 'error');
+        showToast(err.message || '批量测速失败', 'error');
+      } finally {
+        btn.textContent = orig;
+        btn.disabled = false;
       }
     });
 
+    document.getElementById('batchDeleteSelectedBtn')?.addEventListener('click', () => {
+      const ids = Array.from(state.selectedSourceIds);
+      if (!ids.length) return;
+      const desc = document.getElementById('confirmBatchDeleteDesc');
+      if (desc) {
+        desc.textContent = `确定要删除已勾选的 ${ids.length} 个数据源吗？删除后将立即从前台与权限组中移除。`;
+      }
+      document.getElementById('confirmBatchDeleteSourcesModal')?.classList.remove('hidden');
+    });
+
+    document.getElementById('confirmBatchDeleteSubmitBtn')?.addEventListener('click', async () => {
+      const ids = Array.from(state.selectedSourceIds);
+      document.getElementById('confirmBatchDeleteSourcesModal')?.classList.add('hidden');
+      if (ids.length) {
+        await runBatchSource('delete_selected', `批量删除 ${ids.length} 个数据源`, { ids });
+      }
+    });
+
+    document.getElementById('retestFromDetailBtn')?.addEventListener('click', async (e) => {
+      const sourceId = state.detailModalSourceId;
+      if (!sourceId) return;
+      const btn = e.currentTarget;
+      const orig = btn.textContent;
+      btn.textContent = '测试中...';
+      btn.disabled = true;
+      try {
+        const { result } = await apiRequest(`/api/admin/sources/${encodeURIComponent(sourceId)}/test`, { method: 'POST' });
+        await loadSources();
+        const updatedSrc = state.sources.find((s) => s.id === sourceId);
+        if (result.ok) {
+          document.getElementById('sourceErrorDetailModal')?.classList.add('hidden');
+          showToast(`重新测试通过：HTTP ${result.statusCode} · 耗时 ${result.latencyMs} ms`, 'success');
+        } else {
+          openSourceErrorDetailModal(updatedSrc, result);
+          showToast(`依然失败：${result.error}（耗时 ${result.latencyMs} ms）`, 'warning');
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btn.textContent = orig;
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('sourcesTableBody').addEventListener('change', (e) => {
+      const selectCb = e.target.closest('[data-select-source]');
+      if (selectCb) {
+        const id = selectCb.dataset.selectSource;
+        if (selectCb.checked) state.selectedSourceIds.add(id);
+        else state.selectedSourceIds.delete(id);
+        updateSourceSelectionBar();
+        return;
+      }
+      const toggle = e.target.closest('[data-toggle-source]');
+      if (!toggle) return;
+      // Optimistic immediate UI + coalesced debounced batch sync (no per-click blocking/toast spam)
+      queueSourceStateToggle(toggle.dataset.toggleSource, toggle.checked);
+    });
+
     document.getElementById('sourcesTableBody').addEventListener('click', async (e) => {
+      const tagBtn = e.target.closest('[data-filter-tag]');
+      if (tagBtn) {
+        const tag = tagBtn.dataset.filterTag || '';
+        state.sourceTagFilter = state.sourceTagFilter === tag ? '' : tag;
+        const sel = document.getElementById('sourceTagFilter');
+        if (sel) sel.value = state.sourceTagFilter;
+        loadSources();
+        return;
+      }
+
+      const inspectBtn = e.target.closest('[data-inspect-source-error]');
+      if (inspectBtn) {
+        const src = state.sources.find((s) => s.id === inspectBtn.dataset.inspectSourceError);
+        if (src) openSourceErrorDetailModal(src);
+        return;
+      }
+
       const restoreBtn = e.target.closest('[data-restore-source]');
       if (restoreBtn) {
         const sourceId = restoreBtn.dataset.restoreSource;
@@ -1404,18 +2426,22 @@
       if (testBtn) {
         const sourceId = testBtn.dataset.testSource;
         const originalText = testBtn.textContent;
-        testBtn.textContent = '检测中...';
+        testBtn.textContent = '测速中...';
         testBtn.disabled = true;
         try {
           const { result } = await apiRequest(`/api/admin/sources/${encodeURIComponent(sourceId)}/test`, { method: 'POST' });
           let msg = result.ok
-            ? `连通正常（耗时 ${result.latencyMs}ms）`
-            : `检测失败（第 ${result.consecutiveFailures} 次）：${result.error || '不可用'}`;
+            ? `连通正常（HTTP ${result.statusCode} · 延迟 ${result.latencyMs} ms）`
+            : `检测失败（${result.error || '不可用'} · 耗时 ${result.latencyMs} ms）`;
           if (result.autoDisabledTriggered) {
             msg = `连续失败 ${result.consecutiveFailures} 次，已自动禁用 1 天（解禁时间 ${formatTime(result.autoDisabledUntil)}）`;
           }
           showToast(msg, result.ok ? 'success' : 'warning');
           await loadSources();
+          if (!result.ok) {
+            const updatedSrc = state.sources.find((s) => s.id === sourceId);
+            openSourceErrorDetailModal(updatedSrc, result);
+          }
         } catch (err) {
           showToast(err.message, 'error');
         } finally {
@@ -1438,6 +2464,7 @@
         if (!src) return;
         try {
           await apiRequest(`/api/admin/sources/${encodeURIComponent(src.id)}`, { method: 'DELETE' });
+          state.selectedSourceIds.delete(src.id);
           showToast(`已删除数据源 ${src.name}`, 'success');
           loadSources();
         } catch (err) {
@@ -1446,8 +2473,35 @@
       }
     });
 
-    // Global settings & Import/Export
-    document.getElementById('globalSettingsForm').addEventListener('submit', saveGlobalSettings);
+    // Global settings: optimistic auto-coalesced async sync on any toggle/input change + manual save button
+    const globalSettingsForm = document.getElementById('globalSettingsForm');
+    globalSettingsForm.addEventListener('submit', saveGlobalSettings);
+    globalSettingsForm.addEventListener('change', (e) => {
+      if (e.target.closest('input, select')) {
+        queueGlobalSettingsSync();
+      }
+    });
+
+    // Flush any queued admin changes before leaving tab/page
+    window.addEventListener('pagehide', () => {
+      flushPendingSourceStateChanges({ keepalive: true });
+      if (pendingSettingsTimer) {
+        clearTimeout(pendingSettingsTimer);
+        pendingSettingsTimer = null;
+        flushGlobalSettingsSync({ silentToast: true, keepalive: true });
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingSourceStateChanges({ keepalive: true });
+        if (pendingSettingsTimer) {
+          clearTimeout(pendingSettingsTimer);
+          pendingSettingsTimer = null;
+          flushGlobalSettingsSync({ silentToast: true, keepalive: true });
+        }
+      }
+    });
+
     document.getElementById('overviewPruneBtn').addEventListener('click', () => openClearLogsConfirm('all'));
     document.getElementById('settingsPruneBtn').addEventListener('click', () => openClearLogsConfirm('all'));
     document.getElementById('logsPruneBtn').addEventListener('click', () => openClearLogsConfirm(state.logTab === 'search' ? 'search' : 'watch'));

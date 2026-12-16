@@ -9,8 +9,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/tailwind.css?v=20261215">
-  <link rel="stylesheet" href="css/admin.css?v=20261215">
+  <link rel="stylesheet" href="css/tailwind.css?v=20261216">
+  <link rel="stylesheet" href="css/admin.css?v=20261216">
 </head>
 <body>
   <!-- Auth Gate (First-Run Setup or Admin Login) -->
@@ -315,19 +315,21 @@
             <div class="surface-header">
               <div>
                 <h2 class="text-base font-semibold text-slate-100">数据源管理</h2>
-                <p class="text-xs text-slate-400 mt-0.5">原前台所有内置与自定义 API 数据源已全部迁移至此处集中管控</p>
+                <p class="text-xs text-slate-400 mt-0.5">集中管控内置与自定义采集源，后台每 5 分钟自动测速并记录延迟与失败诊断</p>
               </div>
               <div class="flex flex-wrap items-center gap-2">
-                <button id="runHealthCheckAllBtn" type="button" class="btn-secondary">立即全量巡检</button>
-                <button id="batchEnableNormalBtn" type="button" class="btn-secondary">仅启用普通源</button>
-                <button id="batchEnableAllBtn" type="button" class="btn-secondary">全部启用</button>
-                <button id="batchDisableAllBtn" type="button" class="btn-secondary">全部停用</button>
-                <button id="openCreateSourceBtn" type="button" class="btn-primary">添加数据源</button>
+                <button id="runHealthCheckAllBtn" type="button" class="btn-secondary whitespace-nowrap shrink-0">立即全量测速</button>
+                <button id="openImportSourcesBtn" type="button" class="btn-secondary whitespace-nowrap shrink-0">批量导入</button>
+                <button id="exportSourcesBtn" type="button" class="btn-secondary whitespace-nowrap shrink-0">导出 JSON</button>
+                <button id="openCreateSourceBtn" type="button" class="btn-primary whitespace-nowrap shrink-0">添加数据源</button>
               </div>
             </div>
             <div id="sourceHealthBanner" class="px-5 py-3 border-b border-slate-800/80 bg-slate-900/40 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-              <div id="sourceHealthPolicyText">后台自动检查：每 30 分钟自动检测 · 连续失败 ≥ 3 次自动禁用 1 天（24 小时）</div>
-              <div id="sourceHealthLastRunText" class="tabular-nums text-slate-500">尚未执行后台巡检</div>
+              <div id="sourceHealthPolicyText">后台自动测速：每 5 分钟自动检测 · 连续失败 ≥ 3 次自动禁用 1 天（24 小时）</div>
+              <div class="flex items-center gap-3">
+                <span id="sourcesAsyncSyncBadge" class="hidden text-xs font-medium text-sky-400"></span>
+                <div id="sourceHealthLastRunText" class="tabular-nums text-slate-500">尚未执行后台巡检</div>
+              </div>
             </div>
             <div class="p-4 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
               <div class="segmented-group" role="tablist" aria-label="数据源分类筛选">
@@ -338,23 +340,49 @@
                 <button type="button" class="segmented-btn" data-source-filter="disabled">已停用</button>
                 <button type="button" class="segmented-btn" data-source-filter="auto_disabled">自动禁用</button>
               </div>
-              <input id="sourceSearchInput" type="search" class="field-input max-w-xs" placeholder="搜索数据源名称、标识或地址..." aria-label="搜索数据源">
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="batchEnableNormalBtn" type="button" class="btn-secondary text-xs py-1.5 px-2.5 whitespace-nowrap">仅启用普通源</button>
+                <button id="batchEnableAllBtn" type="button" class="btn-secondary text-xs py-1.5 px-2.5 whitespace-nowrap">全部启用</button>
+                <button id="batchDisableAllBtn" type="button" class="btn-secondary text-xs py-1.5 px-2.5 whitespace-nowrap">全部停用</button>
+                <select id="sourceTagFilter" class="field-select text-xs py-1.5 w-auto min-w-[120px]" aria-label="按标签筛选数据源">
+                  <option value="">全部标签</option>
+                </select>
+                <input id="sourceSearchInput" type="search" class="field-input max-w-xs" placeholder="搜索名称、标识、标签或地址..." aria-label="搜索数据源">
+              </div>
+            </div>
+            <!-- 选中数据源后的批量操作栏 -->
+            <div id="sourceBatchSelectionBar" class="hidden px-4 py-2.5 border-b border-slate-800/90 bg-slate-900/80 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-2 text-xs text-slate-200">
+                <span>已选择 <strong id="selectedSourcesCount" class="font-mono tabular-nums text-sky-400">0</strong> 个数据源</span>
+                <button id="clearSourceSelectionBtn" type="button" class="btn-text text-xs">取消选择</button>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="batchEnableSelectedBtn" type="button" class="btn-secondary text-xs py-1 px-2.5 whitespace-nowrap">批量启用</button>
+                <button id="batchDisableSelectedBtn" type="button" class="btn-secondary text-xs py-1 px-2.5 whitespace-nowrap">批量禁用</button>
+                <button id="batchSetTagsSelectedBtn" type="button" class="btn-secondary text-xs py-1 px-2.5 whitespace-nowrap">批量设标签</button>
+                <button id="batchTestSelectedBtn" type="button" class="btn-secondary text-xs py-1 px-2.5 whitespace-nowrap">批量测速</button>
+                <button id="batchExportSelectedBtn" type="button" class="btn-secondary text-xs py-1 px-2.5 whitespace-nowrap">导出所选</button>
+                <button id="batchDeleteSelectedBtn" type="button" class="btn-danger-ghost text-xs py-1 px-2.5 border border-rose-500/40 rounded whitespace-nowrap">批量删除</button>
+              </div>
             </div>
             <div class="data-table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
+                    <th class="w-10 text-center">
+                      <input id="selectAllSourcesCheckbox" type="checkbox" aria-label="全选当前列表数据源">
+                    </th>
                     <th>数据源名称 / 标识</th>
-                    <th>分类</th>
+                    <th>分类与标签</th>
                     <th>API 地址</th>
                     <th class="num-col">排序</th>
-                    <th>连通检测</th>
+                    <th>连通状态与延迟</th>
                     <th>启用状态</th>
                     <th class="text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody id="sourcesTableBody">
-                  <tr><td colspan="7" class="text-center text-slate-500 py-8">加载中...</td></tr>
+                  <tr><td colspan="8" class="text-center text-slate-500 py-8">加载中...</td></tr>
                 </tbody>
               </table>
             </div>
@@ -370,8 +398,11 @@
                   <h2 class="text-base font-semibold text-slate-100">全局站点与功能开关默认值</h2>
                   <p class="text-xs text-slate-400 mt-0.5">原前台所有功能开关统一由管理员在此控制；未被权限组或个人覆盖的用户将继承以下配置</p>
                 </div>
-                <button type="submit" class="btn-primary">保存全部设置</button>
+              <div class="flex items-center gap-3 shrink-0">
+                <span id="settingsSyncStatusBadge" class="hidden text-xs font-medium text-sky-400 whitespace-nowrap"></span>
+                <button type="submit" class="btn-primary whitespace-nowrap shrink-0">立即保存</button>
               </div>
+            </div>
               <div class="p-5 space-y-6">
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
@@ -408,9 +439,9 @@
               </div>
               <div class="p-5 grid grid-cols-1 md:grid-cols-3 gap-6">
                 <div>
-                  <label for="settingHealthCheckIntervalMinutes" class="field-label">自动检查间隔（分钟）</label>
-                  <input id="settingHealthCheckIntervalMinutes" type="number" min="5" max="1440" class="field-input tabular-nums" value="30">
-                  <p class="text-xs text-slate-500 mt-1.5">默认每 30 分钟巡检一次已启用数据源</p>
+                  <label for="settingHealthCheckIntervalMinutes" class="field-label">自动测速巡检间隔（分钟）</label>
+                  <input id="settingHealthCheckIntervalMinutes" type="number" min="5" max="1440" class="field-input tabular-nums" value="5">
+                  <p class="text-xs text-slate-500 mt-1.5">默认每 5 分钟巡检一次已启用数据源并更新延迟（Workers Cron 同步支持）</p>
                 </div>
                 <div>
                   <label for="settingHealthCheckFailureThreshold" class="field-label">连续失败禁用阈值（次）</label>
@@ -609,10 +640,18 @@
                 <label for="userFormSourceMode" class="field-label">数据源访问范围</label>
                 <select id="userFormSourceMode" class="field-select">
                   <option value="inherit">继承权限组</option>
+                  <option value="tags">按资源标签自动过滤（推荐）</option>
                   <option value="all">全部已启用数据源 (*)</option>
-                  <option value="custom">仅限下方勾选数据源</option>
+                  <option value="custom">仅限下方手动勾选数据源</option>
                 </select>
               </div>
+            </div>
+            <div id="userCustomTagsWrap" class="hidden bg-slate-950/70 border border-slate-800 rounded-md p-3 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span class="text-slate-300">勾选允许访问的资源标签（后续新增同标签资源会自动授权）</span>
+                <span id="userTagMatchPreview" class="text-sky-400 tabular-nums"></span>
+              </div>
+              <div id="userCustomTagsList" class="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-36 overflow-y-auto"></div>
             </div>
             <div id="userCustomSourcesWrap" class="hidden bg-slate-950/70 border border-slate-800 rounded-md p-3 max-h-40 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-2"></div>
           </div>
@@ -668,15 +707,26 @@
                 允许访问成人/黄色资源站
               </label>
             </div>
-            <div class="flex items-center gap-4 text-sm">
+            <div class="flex flex-wrap items-center gap-4 text-sm">
               <label class="inline-flex items-center gap-2 cursor-pointer">
                 <input type="radio" name="groupSourceMode" value="all" checked>
                 全部已启用数据源 (*)
               </label>
               <label class="inline-flex items-center gap-2 cursor-pointer">
-                <input type="radio" name="groupSourceMode" value="custom">
-                指定授权数据源
+                <input type="radio" name="groupSourceMode" value="tags">
+                按资源标签自动过滤
               </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input type="radio" name="groupSourceMode" value="custom">
+                手动指定数据源
+              </label>
+            </div>
+            <div id="groupCustomTagsWrap" class="hidden bg-slate-950/70 border border-slate-800 rounded-md p-3 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span class="text-slate-300">勾选允许访问的资源标签（后续新增同标签资源会自动授权）</span>
+                <span id="groupTagMatchPreview" class="text-sky-400 tabular-nums"></span>
+              </div>
+              <div id="groupCustomTagsList" class="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-36 overflow-y-auto"></div>
             </div>
             <div id="groupCustomSourcesWrap" class="hidden bg-slate-950/70 border border-slate-800 rounded-md p-3 max-h-40 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-2"></div>
           </div>
@@ -718,6 +768,11 @@
           <div>
             <label for="sourceFormDetailUrl" class="field-label">Detail 页面基础地址（可选）</label>
             <input id="sourceFormDetailUrl" type="url" class="field-input tabular-nums" placeholder="https://example.com">
+          </div>
+          <div>
+            <label for="sourceFormTags" class="field-label">资源标签 <span class="text-slate-500 font-normal">（多个用逗号或空格分隔，留空自动使用“默认”）</span></label>
+            <input id="sourceFormTags" type="text" class="field-input" placeholder="例如：影视, 常规">
+            <div id="sourceFormTagSuggestions" class="mt-2 flex flex-wrap items-center gap-1.5"></div>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
             <div>
@@ -767,9 +822,126 @@
     </div>
   </div>
 
+  <!-- MODAL: BATCH IMPORT DATA SOURCES (JSON + MULTI-LINE TEXT) -->
+  <div id="sourceImportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sourceImportModalTitle">
+    <div class="modal-dialog" style="max-width: 640px;">
+      <div class="modal-header">
+        <h3 id="sourceImportModalTitle" class="text-base font-semibold text-slate-100">批量导入数据源</h3>
+        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="sourceImportModal" aria-label="关闭批量导入弹窗">关闭</button>
+      </div>
+      <form id="sourceImportForm" class="flex flex-col flex-1 min-h-0">
+        <div class="modal-body space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="segmented-group" role="tablist" aria-label="导入方式切换">
+              <button type="button" class="segmented-btn active" data-import-tab="text">多行文本粘贴</button>
+              <button type="button" class="segmented-btn" data-import-tab="json">JSON 文件 / 粘贴</button>
+            </div>
+            <label id="importJsonFileWrap" class="hidden btn-secondary text-xs py-1.5 px-3 cursor-pointer">
+              选择 JSON 文件
+              <input id="importSourcesJsonFile" type="file" accept=".json,application/json" class="hidden">
+            </label>
+          </div>
+
+          <div id="importFormatHintText" class="text-xs text-slate-400 leading-relaxed bg-slate-950/60 border border-slate-800 rounded-md p-3">
+            每行一条数据源，支持格式：<code class="text-sky-300">名称,API地址,标签1/标签2</code>、<code class="text-sky-300">名称|API地址|成人|标签1/标签2</code> 或直接每行粘贴 <code class="text-sky-300">https://...</code>（未配置标签时自动使用下方默认标签）。
+          </div>
+
+          <div>
+            <label for="sourceImportTextarea" class="field-label">导入内容</label>
+            <textarea id="sourceImportTextarea" rows="7" class="field-input font-mono text-xs leading-relaxed" placeholder="示例：&#10;示例资源A,https://api-a.example.com/api.php/provide/vod,影视/常规&#10;示例资源B|https://api-b.example.com/api.php/provide/vod|常规|短剧&#10;https://api-c.example.com/api.php/provide/vod"></textarea>
+          </div>
+
+          <div>
+            <label for="sourceImportDefaultTags" class="field-label">未配置标签时的默认标签 <span class="text-slate-500 font-normal">（留空则自动使用“默认”）</span></label>
+            <input id="sourceImportDefaultTags" type="text" class="field-input text-xs" value="默认" placeholder="默认（多个标签用逗号分隔，例如：影视, 常规）">
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div class="flex items-center gap-4 text-slate-300">
+              <span class="text-slate-400">重复源处理：</span>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="radio" name="importConflictMode" value="skip" checked>
+                跳过已存在
+              </label>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="radio" name="importConflictMode" value="overwrite">
+                覆盖更新
+              </label>
+            </div>
+            <span id="importPreviewCount" class="font-mono tabular-nums text-slate-400">待解析</span>
+          </div>
+
+          <div id="sourceImportResultBox" class="hidden text-xs rounded-md border border-slate-800 bg-slate-950/70 p-3 space-y-1.5"></div>
+          <p id="sourceImportError" class="text-sm text-danger hidden" role="alert"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="sourceImportModal">关闭</button>
+          <button id="sourceImportSubmitBtn" type="submit" class="btn-primary">开始导入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SOURCE PROBE FAILURE DIAGNOSTICS -->
+  <div id="sourceErrorDetailModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sourceErrorDetailTitle">
+    <div class="modal-dialog" style="max-width: 600px;">
+      <div class="modal-header">
+        <h3 id="sourceErrorDetailTitle" class="text-base font-semibold text-slate-100">数据源探测失败详情</h3>
+        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="sourceErrorDetailModal" aria-label="关闭失败详情弹窗">关闭</button>
+      </div>
+      <div id="sourceErrorDetailBody" class="modal-body space-y-3 text-xs text-slate-300"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal="sourceErrorDetailModal">关闭</button>
+        <button id="retestFromDetailBtn" type="button" class="btn-primary">重新测试</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRM BATCH DELETE DATA SOURCES -->
+  <div id="confirmBatchDeleteSourcesModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmBatchDeleteTitle">
+    <div class="modal-dialog" style="max-width: 440px;">
+      <div class="modal-header">
+        <h3 id="confirmBatchDeleteTitle" class="text-base font-semibold text-slate-100">确认批量删除数据源</h3>
+        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="confirmBatchDeleteSourcesModal" aria-label="关闭批量删除确认弹窗">关闭</button>
+      </div>
+      <div class="modal-body space-y-2">
+        <p id="confirmBatchDeleteDesc" class="text-sm text-slate-200 leading-relaxed"></p>
+        <p class="text-xs text-slate-400">删除后无法恢复，如需保留请先点击「导出所选」备份 JSON。</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal="confirmBatchDeleteSourcesModal">取消</button>
+        <button id="confirmBatchDeleteSubmitBtn" type="button" class="btn-primary bg-rose-600 hover:bg-rose-700 border-rose-500">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: BATCH SET TAGS FOR SELECTED SOURCES -->
+  <div id="batchSetTagsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="batchSetTagsTitle">
+    <div class="modal-dialog" style="max-width: 460px;">
+      <div class="modal-header">
+        <h3 id="batchSetTagsTitle" class="text-base font-semibold text-slate-100">批量设置数据源标签</h3>
+        <button type="button" class="btn-secondary py-1 px-2.5" data-close-modal="batchSetTagsModal" aria-label="关闭批量设标签弹窗">关闭</button>
+      </div>
+      <form id="batchSetTagsForm" class="flex flex-col flex-1 min-h-0">
+        <div class="modal-body space-y-3">
+          <p id="batchSetTagsDesc" class="text-xs text-slate-300"></p>
+          <div>
+            <label for="batchSetTagsInput" class="field-label">目标标签 <span class="text-slate-500 font-normal">（多个用逗号分隔，留空将设为“默认”）</span></label>
+            <input id="batchSetTagsInput" type="text" class="field-input" placeholder="例如：影视, 常规">
+            <div id="batchSetTagsSuggestions" class="mt-2 flex flex-wrap items-center gap-1.5"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="batchSetTagsModal">取消</button>
+          <button type="submit" class="btn-primary">应用标签</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast -->
   <div id="adminToast" class="admin-toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="js/admin.js?v=20261215"></script>
+  <script src="js/admin.js?v=20261216"></script>
 </body>
 </html>

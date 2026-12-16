@@ -2,7 +2,7 @@
 async function handleApiRequest(url) {
     const customApi = url.searchParams.get('customApi') || '';
     const customDetail = url.searchParams.get('customDetail') || '';
-    const source = url.searchParams.get('source') || 'heimuer';
+    const source = url.searchParams.get('source') || '';
     
     try {
         if (url.pathname === '/api/search') {
@@ -41,6 +41,10 @@ async function handleApiRequest(url) {
                 
                 clearTimeout(timeoutId);
                 
+                if (response.status === 401) {
+                    window.LibreAuth?.handleUnauthorized?.('登录状态已失效，请重新登录');
+                    throw new Error('登录状态已失效，请重新登录');
+                }
                 if (!response.ok) {
                     throw new Error(`API请求失败: ${response.status}`);
                 }
@@ -75,7 +79,7 @@ async function handleApiRequest(url) {
         // 详情处理
         if (url.pathname === '/api/detail') {
             const id = url.searchParams.get('id');
-            const sourceCode = url.searchParams.get('source') || 'heimuer'; // 获取源代码
+            const sourceCode = url.searchParams.get('source') || ''; // 获取源代码
             
             if (!id) {
                 throw new Error('缺少视频ID参数');
@@ -629,8 +633,20 @@ async function handleMultipleCustomSearch(searchQuery, customApiUrls) {
             }
         }
         
-        // 非API请求使用原始fetch
-        return originalFetch.apply(this, arguments);
+        // 非本地虚拟API请求使用原始fetch，并统一监听同源业务/代理接口的 401 失效响应
+        const response = await originalFetch.apply(this, arguments);
+        if (
+            response &&
+            response.status === 401 &&
+            requestUrl.origin === window.location.origin &&
+            (requestUrl.pathname.startsWith('/api/') || requestUrl.pathname.startsWith('/proxy/')) &&
+            requestUrl.pathname !== '/api/auth/login' &&
+            requestUrl.pathname !== '/api/auth/setup' &&
+            requestUrl.pathname !== '/api/auth/logout'
+        ) {
+            window.LibreAuth?.handleUnauthorized?.('登录状态已失效，请重新登录');
+        }
+        return response;
     };
 })();
 

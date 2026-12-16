@@ -1,10 +1,24 @@
-# 示例配置文件：
-# - 推荐使用 Cloudflare Pages 网页后台直接配置「绑定（Bindings）」与「环境变量」，无需创建 wrangler.toml。
-# - 如需使用 wrangler CLI 本地部署，可复制本文件为 wrangler.toml 并填入真实的 D1 / KV ID（wrangler.toml 已加入 .gitignore，不会被误提交）。
+# Cloudflare Workers 部署配置示例（同时支持 Static Assets + D1 + KV + 每5分钟 Cron 定时测速）
+# 使用方式：
+#   1. 复制本文件为 wrangler.toml（已加入 .gitignore，不会误提交敏感 ID）
+#   2. 先执行 npm run build 生成最新 css/tailwind.css 与 libs/
+#   3. 填入真实 D1 / KV ID 后执行：npx wrangler deploy
+#
+# 如需部署到 Cloudflare Pages，仍可继续使用项目内置的 functions/ 目录，无需修改代码（或参考下方 Pages 注释）。
 
 name = "libretv"
+main = "worker.js"
 compatibility_date = "2025-01-01"
-pages_build_output_dir = "."
+
+# Cloudflare Workers Static Assets 静态资源托管（.assetsignore 已自动屏蔽后端源码与数据库目录）
+[assets]
+directory = "."
+binding = "ASSETS"
+run_worker_first = true
+
+# 每 5 分钟自动触发一次数据源速度/连通性巡检
+[triggers]
+crons = ["*/5 * * * *"]
 
 # Cloudflare D1 SQLite 数据库绑定（必选，变量名固定为 DB）
 #   npx wrangler d1 create libretv-db

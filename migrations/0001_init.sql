@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS permission_groups (
   name TEXT NOT NULL UNIQUE,
   description TEXT DEFAULT '',
   allowed_source_ids TEXT NOT NULL DEFAULT '["*"]',
+  allowed_source_tags TEXT NOT NULL DEFAULT '["*"]',
   allow_adult_sources INTEGER NOT NULL DEFAULT 0,
   feature_overrides TEXT NOT NULL DEFAULT '{}',
   delegated_switches TEXT NOT NULL DEFAULT '[]',
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
   status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'disabled'
   group_id TEXT,
   custom_allowed_source_ids TEXT, -- NULL means inherit from group
+  custom_allowed_source_tags TEXT, -- NULL means inherit from group
   allow_adult_sources INTEGER, -- NULL means inherit from group, 0/1 overrides
   feature_overrides TEXT NOT NULL DEFAULT '{}',
   delegated_switches TEXT, -- NULL means inherit from group, JSON object/array overrides
@@ -49,15 +51,19 @@ CREATE TABLE IF NOT EXISTS data_sources (
   name TEXT NOT NULL,
   api_url TEXT NOT NULL,
   detail_url TEXT DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '["默认"]',
   is_adult INTEGER NOT NULL DEFAULT 0,
   is_builtin INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL DEFAULT 1,
   sort_order INTEGER NOT NULL DEFAULT 100,
   last_checked_at INTEGER,
   last_check_ok INTEGER,
+  last_latency_ms INTEGER,
+  last_status_code INTEGER,
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
   auto_disabled_until INTEGER,
   last_error TEXT DEFAULT '',
+  last_error_detail TEXT DEFAULT '',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

@@ -1,10 +1,14 @@
 /**
- * LibreTV Frontend Auth, Server-Controlled Policy Sync, Delegated Preferences & Activity Logging
- * All global settings and data sources are managed in /admin.html; users only see switches delegated to them.
+ * LibreTV Frontend Auth (30-Day Local Cache + 401 Re-Auth),
+ * Optimistic UI with Coalesced Async Settings Sync, and Activity Logging.
  */
 
 (function () {
   'use strict';
+
+  const AUTH_CACHE_KEY = 'libretv_auth_cache_v1';
+  const AUTH_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+  const PREFS_DEBOUNCE_MS = 800;
 
   const state = {
     initialized: false,
@@ -12,6 +16,8 @@
     authenticated: false,
     user: null,
     group: null,
+    siteName: 'LibreTV',
+    siteDescription: '自由观影，畅享精彩',
     effectiveSettings: {
       yellowFilterEnabled: true,
       adFilterEnabled: true,
@@ -27,7 +33,14 @@
     activeSourceCodes: [],
     retention: { watchHistoryRetentionDays: 30, searchLogRetentionDays: 7 },
     recentSearches: [],
+    sourceMetaMap: {},
   };
+
+  // Coalesced async preference queue (merges rapid edits into 1 network request)
+  let pendingPrefPatch = {};
+  let pendingPrefTimer = null;
+  let prefSyncInFlight = false;
+  let prefSyncNoticeTimer = null;
 
   function escapeHtml(value) {
     return String(value ?? '')
@@ -36,6 +49,92 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  function buildAuthSnapshotPayload() {
+    return {
+      authenticated: true,
+      user: state.user,
+      group: state.group,
+      siteName: state.siteName,
+      siteDescription: state.siteDescription,
+      effectiveSettings: { ...state.effectiveSettings },
+      delegatedSwitches: { ...state.delegatedSwitches },
+      switchMeta: { ...state.switchMeta },
+      allowedSources: state.allowedSources,
+      activeSourceCodes: [...state.activeSourceCodes],
+      retention: state.retention,
+    };
+  }
+
+  function saveAuthCache(payload, preserveExpiry = false) {
+    try {
+      let expiresAt = Date.now() + AUTH_CACHE_TTL_MS;
+      if (preserveExpiry) {
+        const existing = readAuthCache();
+        if (existing && existing.expiresAt > Date.now()) {
+          expiresAt = existing.expiresAt;
+        }
+      }
+      localStorage.setItem(
+        AUTH_CACHE_KEY,
+        JSON.stringify({
+          version: 1,
+          savedAt: Date.now(),
+          expiresAt,
+          payload,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function readAuthCache() {
+    try {
+      const raw = localStorage.getItem(AUTH_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || !parsed.payload || !parsed.payload.user) {
+        localStorage.removeItem(AUTH_CACHE_KEY);
+        return null;
+      }
+      if (!Number.isFinite(parsed.expiresAt) || Date.now() >= parsed.expiresAt) {
+        localStorage.removeItem(AUTH_CACHE_KEY);
+        return null;
+      }
+      return parsed;
+    } catch {
+      try {
+        localStorage.removeItem(AUTH_CACHE_KEY);
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+  }
+
+  function clearAuthCache() {
+    try {
+      localStorage.removeItem(AUTH_CACHE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleUnauthorized() {
+    clearAuthCache();
+    pendingPrefPatch = {};
+    if (pendingPrefTimer) {
+      clearTimeout(pendingPrefTimer);
+      pendingPrefTimer = null;
+    }
+    state.authenticated = false;
+    state.user = null;
+    state.group = null;
+    document.getElementById('userPrefsPanel')?.classList.remove('show');
+    renderTopUserControls();
+    showAuthModal('login');
   }
 
   async function apiFetch(path, options = {}) {
@@ -55,7 +154,14 @@
       headers,
       body,
       credentials: 'include',
+      keepalive: Boolean(options.keepalive),
     });
+
+    if (res.status === 401 && !options.skipAuthRedirect) {
+      handleUnauthorized();
+      throw new Error('登录状态已过期，请重新登录');
+    }
+
     const data = await res.json().catch(() => ({ ok: false, error: `请求失败 (${res.status})` }));
     if (!res.ok) {
       throw new Error(data.error || `请求失败 (${res.status})`);
@@ -63,21 +169,17 @@
     return data;
   }
 
-  function applyEffectiveConfig(payload) {
-    state.authenticated = true;
-    state.needsSetup = false;
-    state.user = payload.user || null;
-    state.group = payload.group || null;
-    state.effectiveSettings = { ...state.effectiveSettings, ...(payload.effectiveSettings || {}) };
-    state.delegatedSwitches = payload.delegatedSwitches || {};
-    state.switchMeta = payload.switchMeta || {};
-    state.allowedSources = Array.isArray(payload.allowedSources) ? payload.allowedSources : [];
-    state.activeSourceCodes = Array.isArray(payload.activeSourceCodes)
-      ? payload.activeSourceCodes
-      : state.allowedSources.map((s) => s.code);
-    state.retention = payload.retention || state.retention;
+  function rebuildSourceMetaMap() {
+    const map = {};
+    for (const src of state.allowedSources || []) {
+      if (src && src.code) {
+        map[src.code] = src;
+      }
+    }
+    state.sourceMetaMap = map;
+  }
 
-    // Replace runtime API_SITES exclusively with admin-authorized sources for this user
+  function syncRuntimeGlobalsAndStorage() {
     if (typeof window.API_SITES === 'object' && window.API_SITES !== null) {
       for (const k of Object.keys(window.API_SITES)) {
         delete window.API_SITES[k];
@@ -88,18 +190,19 @@
           name: src.name,
           detail: src.detail_url || undefined,
           adult: Boolean(src.is_adult),
+          lastLatencyMs: src.lastLatencyMs ?? null,
+          lastCheckOk: src.lastCheckOk ?? null,
+          lastCheckedAt: src.lastCheckedAt ?? null,
         };
       }
     }
 
-    // Update global selectedAPIs used by js/app.js
     if (typeof window.setSelectedAPIsFromServer === 'function') {
       window.setSelectedAPIsFromServer(state.activeSourceCodes);
     } else {
       window._serverSelectedAPIs = [...state.activeSourceCodes];
     }
 
-    // Mirror effective server flags to localStorage for player.js & douban.js compatibility
     try {
       localStorage.setItem('yellowFilterEnabled', String(Boolean(state.effectiveSettings.yellowFilterEnabled)));
       localStorage.setItem('adFilteringEnabled', String(Boolean(state.effectiveSettings.adFilterEnabled)));
@@ -109,33 +212,56 @@
       // Ignore storage quota errors
     }
 
-    // Update site branding if configured by admin
-    if (payload.siteName) {
-      const brandEl = document.getElementById('siteBrandName');
-      if (brandEl) brandEl.textContent = payload.siteName;
-    }
-    if (payload.siteDescription) {
-      const descEl = document.getElementById('siteBrandDesc');
-      if (descEl) descEl.textContent = payload.siteDescription;
-    }
-
-    // Toggle History button based on allowViewingHistory
     const historyBtnWrap = document.getElementById('historyBtnWrap');
     if (historyBtnWrap) {
       historyBtnWrap.classList.toggle('hidden', !state.effectiveSettings.allowViewingHistory);
     }
 
-    // Toggle recent searches container based on allowSearchHistory
     const recentSearchesEl = document.getElementById('recentSearches');
     if (recentSearchesEl) {
       recentSearchesEl.classList.toggle('hidden', !state.effectiveSettings.allowSearchHistory);
     }
+  }
 
-    // Update top-right user controls & admin entry
+  function applyEffectiveConfig(payload, { persistCache = true, preserveExpiry = false, fullRenderPrefs = true } = {}) {
+    state.authenticated = true;
+    state.needsSetup = false;
+    state.user = payload.user || state.user;
+    state.group = payload.group || state.group;
+    if (payload.siteName) state.siteName = payload.siteName;
+    if (payload.siteDescription) state.siteDescription = payload.siteDescription;
+    state.effectiveSettings = { ...state.effectiveSettings, ...(payload.effectiveSettings || {}) };
+    if (payload.delegatedSwitches) state.delegatedSwitches = payload.delegatedSwitches;
+    if (payload.switchMeta) state.switchMeta = payload.switchMeta;
+    if (Array.isArray(payload.allowedSources)) state.allowedSources = payload.allowedSources;
+    state.activeSourceCodes = Array.isArray(payload.activeSourceCodes)
+      ? payload.activeSourceCodes
+      : state.allowedSources.map((s) => s.code);
+    state.retention = payload.retention || state.retention;
+
+    rebuildSourceMetaMap();
+    syncRuntimeGlobalsAndStorage();
+
+    if (persistCache && state.user) {
+      saveAuthCache(buildAuthSnapshotPayload(), preserveExpiry);
+    }
+
+    if (state.siteName) {
+      const brandEl = document.getElementById('siteBrandName');
+      if (brandEl) brandEl.textContent = state.siteName;
+    }
+    if (state.siteDescription) {
+      const descEl = document.getElementById('siteBrandDesc');
+      if (descEl) descEl.textContent = state.siteDescription;
+    }
+
     renderTopUserControls();
-    renderUserPrefsPanel();
+    if (fullRenderPrefs) {
+      renderUserPrefsPanel();
+    } else {
+      updatePrefsSourceSummaryOnly();
+    }
 
-    // Sync Douban area visibility & tag controls
     if (typeof window.updateDoubanVisibility === 'function') {
       window.updateDoubanVisibility();
     }
@@ -165,6 +291,69 @@
     }
   }
 
+  function ensureSyncStatusBadge() {
+    const panel = document.getElementById('userPrefsPanel');
+    if (!panel) return null;
+    let badge = document.getElementById('prefsAsyncSyncBadge');
+    if (!badge) {
+      const metaEl = document.getElementById('prefsUserMeta');
+      if (metaEl && metaEl.parentElement) {
+        badge = document.createElement('div');
+        badge.id = 'prefsAsyncSyncBadge';
+        badge.className = 'text-[11px] text-slate-400 mt-1 hidden';
+        metaEl.parentElement.appendChild(badge);
+      }
+    }
+    return badge;
+  }
+
+  function setPrefSyncStatus(text, tone = 'muted') {
+    const badge = ensureSyncStatusBadge();
+    if (!badge) return;
+    if (prefSyncNoticeTimer) {
+      clearTimeout(prefSyncNoticeTimer);
+      prefSyncNoticeTimer = null;
+    }
+    if (!text) {
+      badge.classList.add('hidden');
+      return;
+    }
+    const colorMap = {
+      muted: 'text-slate-400',
+      syncing: 'text-sky-400',
+      saved: 'text-emerald-400',
+      error: 'text-rose-400',
+    };
+    badge.className = `text-[11px] mt-1 ${colorMap[tone] || colorMap.muted}`;
+    badge.textContent = text;
+    if (tone === 'saved') {
+      prefSyncNoticeTimer = setTimeout(() => {
+        badge.classList.add('hidden');
+      }, 2200);
+    }
+  }
+
+  function updatePrefsSourceSummaryOnly() {
+    const sourceSummaryEl = document.getElementById('prefsSourceSummary');
+    if (!sourceSummaryEl) return;
+    const activeSet = new Set(state.activeSourceCodes);
+    const activeSources = state.allowedSources.filter((src) => activeSet.has(src.code));
+    if (activeSources.length === 0) {
+      sourceSummaryEl.innerHTML = '<div class="text-xs text-slate-500">已启用数据源：暂无</div>';
+    } else {
+      sourceSummaryEl.innerHTML = `
+        <div class="text-xs font-medium text-slate-400 mb-1.5">已启用数据源（${activeSources.length}）</div>
+        <div class="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+          ${activeSources
+            .map(
+              (src) =>
+                `<span class="inline-block px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700/70 text-[11px] text-slate-200">${escapeHtml(src.name)}</span>`
+            )
+            .join('')}
+        </div>`;
+    }
+  }
+
   function renderUserPrefsPanel() {
     const panel = document.getElementById('userPrefsPanel');
     if (!panel || !state.authenticated || !state.user) return;
@@ -184,29 +373,10 @@
     const lockedList = document.getElementById('lockedSwitchesList');
     const sourcePickerWrap = document.getElementById('delegatedSourcePickerWrap');
     const sourcePickerList = document.getElementById('delegatedSourcePickerList');
-    const sourceSummaryEl = document.getElementById('prefsSourceSummary');
+
+    updatePrefsSourceSummaryOnly();
 
     const activeSet = new Set(state.activeSourceCodes);
-    const activeSources = state.allowedSources.filter((src) => activeSet.has(src.code));
-
-    if (sourceSummaryEl) {
-      if (activeSources.length === 0) {
-        sourceSummaryEl.innerHTML =
-          '<div class="text-xs text-slate-500">已启用数据源：暂无</div>';
-      } else {
-        sourceSummaryEl.innerHTML = `
-          <div class="text-xs font-medium text-slate-400 mb-1.5">已启用数据源（${activeSources.length}）</div>
-          <div class="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-            ${activeSources
-              .map(
-                (src) =>
-                  `<span class="inline-block px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700/70 text-[11px] text-slate-200">${escapeHtml(src.name)}</span>`
-              )
-              .join('')}
-          </div>`;
-      }
-    }
-
     const delegatedEntries = [];
     const lockedEntries = [];
 
@@ -286,20 +456,123 @@
     }
   }
 
-  async function saveDelegatedPreference(patch) {
+  /**
+   * Optimistically apply preference patch to UI & 30-day cache immediately,
+   * then coalesce consecutive adjustments of the same category into a single async PUT.
+   */
+  function queueDelegatedPreferencePatch(patch, { rebuildSourcePicker = false } = {}) {
+    // 1. Immediate optimistic UI & local cache update
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === 'selectedSourceCodes' && Array.isArray(v)) {
+        state.activeSourceCodes = [...v];
+      } else if (k in state.effectiveSettings && typeof v === 'boolean') {
+        state.effectiveSettings[k] = v;
+      }
+    }
+
+    syncRuntimeGlobalsAndStorage();
+    saveAuthCache(buildAuthSnapshotPayload(), true);
+    updatePrefsSourceSummaryOnly();
+
+    if (rebuildSourcePicker) {
+      const sourcePickerWrap = document.getElementById('delegatedSourcePickerWrap');
+      const canPickSources = Boolean(
+        state.delegatedSwitches.allowSourceSelection && state.effectiveSettings.allowSourceSelection
+      );
+      if (sourcePickerWrap) {
+        sourcePickerWrap.classList.toggle('hidden', !canPickSources);
+      }
+      if (canPickSources) {
+        renderUserPrefsPanel();
+      }
+    }
+
+    if ('doubanEnabled' in patch && typeof window.updateDoubanVisibility === 'function') {
+      window.updateDoubanVisibility();
+    }
+    if ('allowDoubanTagManage' in patch && typeof window.renderDoubanTags === 'function') {
+      window.renderDoubanTags();
+    }
+
+    // 2. Coalesce into pending batch queue
+    pendingPrefPatch = { ...pendingPrefPatch, ...patch };
+    setPrefSyncStatus('待同步到后台...', 'syncing');
+
+    if (pendingPrefTimer) {
+      clearTimeout(pendingPrefTimer);
+    }
+    pendingPrefTimer = setTimeout(() => {
+      pendingPrefTimer = null;
+      flushPendingPreferences();
+    }, PREFS_DEBOUNCE_MS);
+  }
+
+  async function flushPendingPreferences({ keepalive = false } = {}) {
+    if (!state.authenticated) {
+      pendingPrefPatch = {};
+      return;
+    }
+    const keys = Object.keys(pendingPrefPatch);
+    if (keys.length === 0) return;
+
+    if (prefSyncInFlight && !keepalive) {
+      // Wait and re-flush once in-flight request finishes
+      if (!pendingPrefTimer) {
+        pendingPrefTimer = setTimeout(() => {
+          pendingPrefTimer = null;
+          flushPendingPreferences();
+        }, 350);
+      }
+      return;
+    }
+
+    const batchPayload = { ...pendingPrefPatch };
+    pendingPrefPatch = {};
+    prefSyncInFlight = true;
+    setPrefSyncStatus('正在后台同步...', 'syncing');
+
     try {
-      const res = await apiFetch('/api/me/preferences', { method: 'PUT', body: patch });
-      if (res.config) {
-        applyEffectiveConfig(res.config);
+      const res = await apiFetch('/api/me/preferences', {
+        method: 'PUT',
+        body: batchPayload,
+        keepalive,
+      });
+      if (!keepalive && res && res.config) {
+        // Keep any newer optimistic edits queued while this request was in-flight
+        const merged = { ...res.config };
+        if (Object.keys(pendingPrefPatch).length > 0) {
+          merged.effectiveSettings = { ...(merged.effectiveSettings || {}) };
+          for (const [k, v] of Object.entries(pendingPrefPatch)) {
+            if (k === 'selectedSourceCodes' && Array.isArray(v)) {
+              merged.activeSourceCodes = [...v];
+            } else if (typeof v === 'boolean') {
+              merged.effectiveSettings[k] = v;
+            }
+          }
+        }
+        applyEffectiveConfig(merged, {
+          persistCache: true,
+          preserveExpiry: true,
+          fullRenderPrefs: false,
+        });
       }
-      if (typeof window.showToast === 'function') {
-        window.showToast('个人偏好已保存', 'success');
-      }
+      setPrefSyncStatus('已自动同步', 'saved');
     } catch (err) {
-      if (typeof window.showToast === 'function') {
-        window.showToast(err.message || '保存失败', 'error');
+      setPrefSyncStatus('同步失败', 'error');
+      if (!keepalive && state.authenticated) {
+        if (typeof window.showToast === 'function') {
+          window.showToast(err.message || '设置同步失败，已恢复服务器配置', 'error');
+        }
+        await refreshSession({ forceNetwork: true });
       }
-      await refreshSession();
+    } finally {
+      prefSyncInFlight = false;
+      if (!keepalive && Object.keys(pendingPrefPatch).length > 0 && !pendingPrefTimer) {
+        pendingPrefTimer = setTimeout(() => {
+          pendingPrefTimer = null;
+          flushPendingPreferences();
+        }, 300);
+      }
     }
   }
 
@@ -384,31 +657,74 @@
     await loadServerRecentSearches();
   }
 
-  async function refreshSession() {
+  function updateCachedSourceSpeeds(speedList) {
+    if (!Array.isArray(speedList) || !state.allowedSources.length) return;
+    const byCode = new Map(speedList.map((item) => [item.code, item]));
+    let changed = false;
+    state.allowedSources = state.allowedSources.map((src) => {
+      const next = byCode.get(src.code);
+      if (!next) return src;
+      changed = true;
+      return {
+        ...src,
+        lastLatencyMs: next.lastLatencyMs ?? null,
+        lastCheckOk: next.lastCheckOk ?? null,
+        lastCheckedAt: next.lastCheckedAt ?? null,
+        lastStatusCode: next.lastStatusCode ?? null,
+      };
+    });
+    if (changed) {
+      rebuildSourceMetaMap();
+      syncRuntimeGlobalsAndStorage();
+      saveAuthCache(buildAuthSnapshotPayload(), true);
+    }
+  }
+
+  async function refreshSession({ forceNetwork = false } = {}) {
+    // 1. Instant boot from 30-day local cache when available (no blocking network check)
+    if (!forceNetwork) {
+      const cached = readAuthCache();
+      if (cached && cached.payload && cached.payload.user) {
+        state.initialized = true;
+        hideAuthModal();
+        applyEffectiveConfig(cached.payload, { persistCache: false });
+        // Non-blocking background recent searches fetch (will automatically trigger re-login only if 401)
+        if (document.getElementById('recentSearches')) {
+          loadServerRecentSearches().catch(() => {});
+        }
+        return true;
+      }
+    }
+
+    // 2. Network auth check (first login, cache expired after 30 days, or explicit refresh)
     try {
       const [status, me] = await Promise.all([
-        apiFetch('/api/auth/status'),
-        apiFetch('/api/auth/me'),
+        apiFetch('/api/auth/status', { skipAuthRedirect: true }),
+        apiFetch('/api/auth/me', { skipAuthRedirect: true }),
       ]);
 
       state.initialized = true;
       state.needsSetup = Boolean(status.needsSetup);
 
       if (status.needsSetup) {
+        clearAuthCache();
         state.authenticated = false;
         showAuthModal('setup');
         return false;
       }
 
       if (!me.authenticated || !me.user) {
+        clearAuthCache();
         state.authenticated = false;
         showAuthModal('login');
         return false;
       }
 
       hideAuthModal();
-      applyEffectiveConfig(me);
-      await loadServerRecentSearches();
+      applyEffectiveConfig(me, { persistCache: true, preserveExpiry: false });
+      if (document.getElementById('recentSearches')) {
+        loadServerRecentSearches().catch(() => {});
+      }
       return true;
     } catch (err) {
       console.error('初始化会话失败:', err);
@@ -451,8 +767,12 @@
           return;
         }
         try {
-          await apiFetch('/api/auth/login', { method: 'POST', body: { username, password } });
-          await refreshSession();
+          await apiFetch('/api/auth/login', {
+            method: 'POST',
+            body: { username, password },
+            skipAuthRedirect: true,
+          });
+          await refreshSession({ forceNetwork: true });
           document.dispatchEvent(new CustomEvent('passwordVerified'));
         } catch (err) {
           if (errEl) {
@@ -490,8 +810,9 @@
           await apiFetch('/api/auth/setup', {
             method: 'POST',
             body: { username, displayName: username, password },
+            skipAuthRedirect: true,
           });
-          await refreshSession();
+          await refreshSession({ forceNetwork: true });
           document.dispatchEvent(new CustomEvent('passwordVerified'));
         } catch (err) {
           if (errEl) {
@@ -502,13 +823,16 @@
       });
     }
 
-    // Delegated preference switches inside #userPrefsPanel
     const prefsPanel = document.getElementById('userPrefsPanel');
     if (prefsPanel) {
       prefsPanel.addEventListener('change', (e) => {
         const switchInput = e.target.closest('[data-delegated-switch]');
         if (switchInput) {
-          saveDelegatedPreference({ [switchInput.dataset.delegatedSwitch]: switchInput.checked });
+          const key = switchInput.dataset.delegatedSwitch;
+          queueDelegatedPreferencePatch(
+            { [key]: switchInput.checked },
+            { rebuildSourcePicker: key === 'allowSourceSelection' }
+          );
           return;
         }
         const srcCheckbox = e.target.closest('[data-delegated-source]');
@@ -523,11 +847,7 @@
             }
             return;
           }
-          state.activeSourceCodes = [...checkedCodes];
-          if (typeof window.setSelectedAPIsFromServer === 'function') {
-            window.setSelectedAPIsFromServer(checkedCodes);
-          }
-          saveDelegatedPreference({ selectedSourceCodes: checkedCodes });
+          queueDelegatedPreferencePatch({ selectedSourceCodes: checkedCodes });
         }
       });
 
@@ -546,7 +866,13 @@
     const logoutBtn = document.getElementById('frontendLogoutBtn');
     if (logoutBtn) {
       logoutBtn.addEventListener('click', async () => {
-        await apiFetch('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+        clearAuthCache();
+        pendingPrefPatch = {};
+        if (pendingPrefTimer) {
+          clearTimeout(pendingPrefTimer);
+          pendingPrefTimer = null;
+        }
+        await apiFetch('/api/auth/logout', { method: 'POST', body: {}, skipAuthRedirect: true }).catch(() => {});
         state.authenticated = false;
         state.user = null;
         document.getElementById('userPrefsPanel')?.classList.remove('show');
@@ -554,9 +880,18 @@
         showAuthModal('login');
       });
     }
+
+    // Flush queued preference edits before tab hide/navigation
+    window.addEventListener('pagehide', () => {
+      flushPendingPreferences({ keepalive: true });
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingPreferences({ keepalive: true });
+      }
+    });
   }
 
-  // Expose global controller
   window.LibreAuth = {
     getState: () => state,
     isAuthenticated: () => state.authenticated,
@@ -566,6 +901,12 @@
         ? Boolean(state.effectiveSettings[key])
         : fallback,
     getRecentSearches: () => state.recentSearches || [],
+    getSourceMeta: (code) => state.sourceMetaMap[code] || null,
+    getAllowedSources: () => state.allowedSources || [],
+    updateCachedSourceSpeeds,
+    handleUnauthorized,
+    clearAuthCache,
+    flushPendingPreferences,
     showAuthModal,
     hideAuthModal,
     refreshSession,
@@ -579,6 +920,6 @@
 
   document.addEventListener('DOMContentLoaded', async () => {
     bindFrontendAuthUi();
-    await refreshSession();
+    await refreshSession({ forceNetwork: false });
   });
 })();

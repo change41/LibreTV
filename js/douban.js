@@ -237,7 +237,7 @@ function renderDoubanMovieTvSwitch() {
             setupDoubanRefreshBtn();
             
             // 初始加载热门内容
-            if (localStorage.getItem('doubanEnabled') === 'true') {
+            if (isDoubanFeatureEnabled()) {
                 renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
             }
         }
@@ -263,7 +263,7 @@ function renderDoubanMovieTvSwitch() {
             setupDoubanRefreshBtn();
             
             // 初始加载热门内容
-            if (localStorage.getItem('doubanEnabled') === 'true') {
+            if (isDoubanFeatureEnabled()) {
                 renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
             }
         }
@@ -422,9 +422,13 @@ async function fetchDoubanData(url) {
             await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url)) :
             PROXY_URL + encodeURIComponent(url);
             
-        // 尝试直接访问（豆瓣API可能允许部分CORS请求）
         const response = await fetch(proxiedUrl, fetchOptions);
         clearTimeout(timeoutId);
+
+        if (response.status === 401 && window.LibreAuth?.handleUnauthorized) {
+            window.LibreAuth.handleUnauthorized();
+            throw new Error('登录状态已过期，请重新登录');
+        }
         
         if (!response.ok) {
             throw new Error(`HTTP error! Status: ${response.status}`);

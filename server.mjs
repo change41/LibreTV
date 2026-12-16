@@ -306,21 +306,33 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
     let retries = 0;
 
     const parsedTarget = new URL(targetUrl);
-    const upstreamReferer = /(?:^|\.)douban(?:io)?\.com$/i.test(parsedTarget.hostname)
-      ? 'https://movie.douban.com/'
-      : `${parsedTarget.origin}/`;
+    const isDouban = /(?:^|\.)douban(?:io)?\.com$/i.test(parsedTarget.hostname);
+    const isImage =
+      /(?:^|\.)doubanio\.com$/i.test(parsedTarget.hostname) ||
+      /\.(?:jpg|jpeg|png|gif|webp|bmp|tiff|svg|avif|heic|ico)(?:\?|$)/i.test(targetUrl);
+    const upstreamReferer = isDouban ? 'https://movie.douban.com/' : `${parsedTarget.origin}/`;
+    const upstreamAccept = isImage
+      ? 'image/avif,image/webp,image/apng,image/jpeg,image/*,*/*;q=0.8'
+      : isDouban
+        ? 'application/json, text/plain, */*'
+        : '*/*';
 
     const makeRequest = async () => {
       try {
+        const upstreamHeaders = {
+          'User-Agent': config.userAgent,
+          Referer: upstreamReferer,
+          Accept: upstreamAccept,
+          'Accept-Language': req.headers['accept-language'] || 'zh-CN,zh;q=0.9,en;q=0.8',
+        };
+        if (!isImage && !isDouban && req.headers.range) {
+          upstreamHeaders.Range = req.headers.range;
+        }
         const resUpstream = await fetch(targetUrl, {
           method: 'GET',
           redirect: 'follow',
           signal: AbortSignal.timeout(config.timeout),
-          headers: {
-            'User-Agent': config.userAgent,
-            'Referer': upstreamReferer,
-            'Accept': '*/*',
-          },
+          headers: upstreamHeaders,
         });
         return resUpstream;
       } catch (error) {
@@ -351,13 +363,26 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       'connection',
       'keep-alive',
     ]);
+    const upstreamContentType = (response.headers.get('content-type') || '').toLowerCase();
+    const treatAsImageOrDouban = isImage || isDouban || upstreamContentType.startsWith('image/');
+    if (treatAsImageOrDouban) {
+      sensitiveHeaders.add('content-range');
+      sensitiveHeaders.add('accept-ranges');
+    }
 
-    res.status(response.status);
+    const outStatus = treatAsImageOrDouban && response.status === 206 ? 200 : response.status;
+    res.status(outStatus);
     response.headers.forEach((value, key) => {
       if (!sensitiveHeaders.has(key.toLowerCase())) {
         res.setHeader(key, value);
       }
     });
+    if (treatAsImageOrDouban) {
+      res.setHeader('Accept-Ranges', 'none');
+      if (outStatus === 200) {
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+      }
+    }
 
     if (response.body) {
       const nodeStream = Readable.fromWeb(response.body);
@@ -378,8 +403,8 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
   }
 });
 
-// Block direct static access to sensitive directories
-app.use(['/data', '/migrations', '/lib', '/.env', '/wrangler.toml'], (req, res) => {
+// Block direct static access to sensitive directories and server/config files
+app.use(['/data', '/migrations', '/lib', '/.env', '/wrangler.toml', '/wrangler.toml.example', '/sources.example.json', '/sources.json', '/worker.js'], (req, res) => {
   res.status(404).send('页面未找到');
 });
 

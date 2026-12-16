@@ -10,8 +10,8 @@
     "start": "node server.mjs",
     "sync:libs": "node scripts/sync-vendor-libs.mjs",
     "build:css": "tailwindcss -i ./css/tailwind-input.css -o ./css/tailwind.css --minify",
-    "build": "npm run sync:libs && npm run build:css && node --check server.mjs && node --check lib/policy-engine.mjs && node --check lib/auth.mjs && node --check lib/db-init.mjs && node --check lib/db.mjs && node --check lib/admin-service.mjs && node --check lib/router.mjs && node --check functions/api/[[path]].js && node --check functions/_middleware.js",
-    "lint": "node --check server.mjs && node --check lib/policy-engine.mjs && node --check lib/auth.mjs && node --check lib/db-init.mjs && node --check lib/db.mjs && node --check lib/admin-service.mjs && node --check lib/router.mjs && node --check functions/proxy/[[path]].js && node --check js/auth-client.js && node --check js/admin.js && node --check js/app.js && node --check js/ui.js && node --check js/douban.js && node --check js/search.js && node --check js/password.js && node --check js/player.js"
+    "build": "npm run sync:libs && npm run build:css && node --check server.mjs && node --check worker.js && node --check lib/policy-engine.mjs && node --check lib/auth.mjs && node --check lib/db-init.mjs && node --check lib/db.mjs && node --check lib/admin-service.mjs && node --check lib/router.mjs && node --check lib/proxy.mjs && node --check functions/api/[[path]].js && node --check functions/proxy/[[path]].js && node --check functions/_middleware.js",
+    "lint": "node --check server.mjs && node --check worker.js && node --check lib/policy-engine.mjs && node --check lib/auth.mjs && node --check lib/db-init.mjs && node --check lib/db.mjs && node --check lib/admin-service.mjs && node --check lib/router.mjs && node --check lib/proxy.mjs && node --check functions/proxy/[[path]].js && node --check js/auth-client.js && node --check js/admin.js && node --check js/app.js && node --check js/ui.js && node --check js/douban.js && node --check js/search.js && node --check js/password.js && node --check js/player.js"
   },
   "dependencies": {
     "@tailwindcss/cli": "^4.3.5",

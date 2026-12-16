@@ -1,32 +1,7 @@
-const CUSTOMER_SITES = {
-    // qiqi: {
-    //     api: 'https://www.qiqidys.com/api.php/provide/vod',
-    //     name: '七七资源',
-    // },
-    maotai: {
-        name: "茅台资源",
-        api: "https://caiji.maotaizy.cc/api.php/provide/vod"
-    },
-    baiwan: {
-        name: "百万资源",
-        api: "https://api.bwzyz.com/api.php/provide/vod",
-        adult: true
-    },
-    ziyuan115: {
-        name: "115资源",
-        api: "https://155api.com/api.php/provide/vod",
-        adult: true
-    },
-    shenlin: {
-        name: "森林资源",
-        api: "http://slapibf.com/api.php/provide/vod",
-        adult: true
-    }
-};
+// 扩展资源站已统一迁至独立配置文件 sources.example.json 与管理后台「数据源管理」
+// 此处保留空对象以兼容现有脚本引用
+const CUSTOMER_SITES = {};
 
-// 调用全局方法合并
-if (window.extendAPISites) {
+if (window.extendAPISites && Object.keys(CUSTOMER_SITES).length > 0) {
     window.extendAPISites(CUSTOMER_SITES);
-} else {
-    console.error("错误：请先加载 config.js！");
 }
