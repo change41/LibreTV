@@ -1067,17 +1067,57 @@
     }
   }
 
-  async function triggerPruneLogs() {
+  let pendingClearLogsScope = 'all';
+
+  function updateLogsClearButtonLabel() {
+    const btn = document.getElementById('logsPruneBtn');
+    if (!btn) return;
+    btn.textContent = state.logTab === 'watch' ? '清空全部观看历史' : '清空全部搜索记录';
+  }
+
+  function openClearLogsConfirm(scope = 'all') {
+    pendingClearLogsScope = scope === 'watch' || scope === 'search' ? scope : 'all';
+    const titleEl = document.getElementById('confirmClearLogsTitle');
+    const descEl = document.getElementById('confirmClearLogsDesc');
+    if (pendingClearLogsScope === 'watch') {
+      if (titleEl) titleEl.textContent = '确认清空全部观看历史';
+      if (descEl) descEl.textContent = '确定要清空所有用户的全部观看历史与播放进度吗？此操作不可恢复。';
+    } else if (pendingClearLogsScope === 'search') {
+      if (titleEl) titleEl.textContent = '确认清空全部搜索记录';
+      if (descEl) descEl.textContent = '确定要清空所有用户的全部搜索记录吗？此操作不可恢复。';
+    } else {
+      if (titleEl) titleEl.textContent = '确认清空全部历史记录';
+      if (descEl) descEl.textContent = '确定要清空全部观看历史与搜索记录吗？此操作将删除所有用户的历史数据且不可恢复。';
+    }
+    document.getElementById('confirmClearLogsModal')?.classList.remove('hidden');
+  }
+
+  async function executeClearLogs() {
+    const submitBtn = document.getElementById('confirmClearLogsSubmitBtn');
+    if (submitBtn) submitBtn.disabled = true;
     try {
-      const res = await apiRequest('/api/admin/logs/prune', { method: 'POST', body: {} });
-      showToast(
-        `已按策略（观看历史 ${res.watchDays} 天 / 搜索 ${res.searchDays} 天）清理：观看历史 ${res.deletedWatchHistory} 条，搜索记录 ${res.deletedSearchLogs} 条`,
-        'success'
-      );
+      const res = await apiRequest('/api/admin/logs/clear', {
+        method: 'POST',
+        body: { scope: pendingClearLogsScope },
+      });
+      document.getElementById('confirmClearLogsModal')?.classList.add('hidden');
+      if (res.scope === 'watch') {
+        showToast(`已清空全部观看历史（共删除 ${res.deletedWatchHistory} 条）`, 'success');
+      } else if (res.scope === 'search') {
+        showToast(`已清空全部搜索记录（共删除 ${res.deletedSearchLogs} 条）`, 'success');
+      } else {
+        showToast(
+          `已清空全部历史记录：观看历史 ${res.deletedWatchHistory} 条，搜索记录 ${res.deletedSearchLogs} 条`,
+          'success'
+        );
+      }
       if (state.activeTab === 'overview') loadOverview();
       else if (state.activeTab === 'logs') loadLogs();
+      else loadOverview();
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   }
 
@@ -1170,6 +1210,7 @@
           document.querySelectorAll('[data-log-tab]').forEach((b) => {
             b.classList.toggle('active', b.dataset.logTab === state.logTab);
           });
+          updateLogsClearButtonLabel();
         }
         switchTab(btn.dataset.jumpTab);
       });
@@ -1407,9 +1448,10 @@
 
     // Global settings & Import/Export
     document.getElementById('globalSettingsForm').addEventListener('submit', saveGlobalSettings);
-    document.getElementById('overviewPruneBtn').addEventListener('click', triggerPruneLogs);
-    document.getElementById('settingsPruneBtn').addEventListener('click', triggerPruneLogs);
-    document.getElementById('logsPruneBtn').addEventListener('click', triggerPruneLogs);
+    document.getElementById('overviewPruneBtn').addEventListener('click', () => openClearLogsConfirm('all'));
+    document.getElementById('settingsPruneBtn').addEventListener('click', () => openClearLogsConfirm('all'));
+    document.getElementById('logsPruneBtn').addEventListener('click', () => openClearLogsConfirm(state.logTab === 'search' ? 'search' : 'watch'));
+    document.getElementById('confirmClearLogsSubmitBtn')?.addEventListener('click', executeClearLogs);
 
     document.getElementById('exportConfigBtn').addEventListener('click', async () => {
       try {
@@ -1456,6 +1498,7 @@
         document.querySelectorAll('[data-log-tab]').forEach((b) => {
           b.classList.toggle('active', b === btn);
         });
+        updateLogsClearButtonLabel();
         loadLogs();
       });
     });

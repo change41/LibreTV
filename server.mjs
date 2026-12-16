@@ -305,6 +305,11 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
     const maxRetries = config.maxRetries;
     let retries = 0;
 
+    const parsedTarget = new URL(targetUrl);
+    const upstreamReferer = /(?:^|\.)douban(?:io)?\.com$/i.test(parsedTarget.hostname)
+      ? 'https://movie.douban.com/'
+      : `${parsedTarget.origin}/`;
+
     const makeRequest = async () => {
       try {
         const resUpstream = await fetch(targetUrl, {
@@ -313,6 +318,8 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
           signal: AbortSignal.timeout(config.timeout),
           headers: {
             'User-Agent': config.userAgent,
+            'Referer': upstreamReferer,
+            'Accept': '*/*',
           },
         });
         return resUpstream;

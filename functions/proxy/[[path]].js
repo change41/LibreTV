@@ -209,11 +209,15 @@ export async function onRequest(context) {
     }
 
     function buildUpstreamHeaders(targetUrl) {
+        const parsed = new URL(targetUrl);
+        const referer = /(?:^|\.)douban(?:io)?\.com$/i.test(parsed.hostname)
+            ? 'https://movie.douban.com/'
+            : `${parsed.origin}/`;
         const headers = new Headers({
             'User-Agent': getRandomUserAgent(),
             'Accept': '*/*',
             'Accept-Language': request.headers.get('Accept-Language') || 'zh-CN,zh;q=0.9,en;q=0.8',
-            'Referer': `${new URL(targetUrl).origin}/`,
+            'Referer': referer,
         });
         const rangeHeader = request.headers.get('Range');
         if (rangeHeader) {
@@ -260,7 +264,9 @@ export async function onRequest(context) {
             const v = upstream.headers.get(h);
             if (v) finalHeaders.set(h, v);
         }
-        finalHeaders.set('Cache-Control', `public, max-age=${CACHE_TTL}`);
+        const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+        const maxAge = contentType.startsWith('image/') ? Math.max(CACHE_TTL, 86400) : CACHE_TTL;
+        finalHeaders.set('Cache-Control', `public, max-age=${maxAge}`);
         return createResponse(upstream.body, upstream.status, finalHeaders);
     }
 

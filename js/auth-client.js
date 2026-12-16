@@ -523,6 +523,10 @@
             }
             return;
           }
+          state.activeSourceCodes = [...checkedCodes];
+          if (typeof window.setSelectedAPIsFromServer === 'function') {
+            window.setSelectedAPIsFromServer(checkedCodes);
+          }
           saveDelegatedPreference({ selectedSourceCodes: checkedCodes });
         }
       });

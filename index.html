@@ -197,8 +197,9 @@
             <!-- 搜索结果：初始隐藏 -->
             <div id="resultsArea" class="w-full hidden">
                 <div class="mx-auto max-w-7xl px-2"> <!-- 添加最大宽度限制并居中 -->
-                    <div class="flex justify-end items-center mb-4">
-                        <div class="text-sm text-gray-400">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+                        <div id="searchSourceFilters" class="flex flex-wrap items-center gap-2" role="tablist" aria-label="按数据源筛选搜索结果"></div>
+                        <div class="text-sm text-gray-400 whitespace-nowrap shrink-0 self-end sm:self-auto">
                             <span id="searchResultsCount">0</span> 个结果
                         </div>
                     </div>
