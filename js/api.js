@@ -35,7 +35,10 @@ async function handleApiRequest(url) {
                     PROXY_URL + encodeURIComponent(apiUrl);
                     
                 const response = await fetch(proxiedUrl, {
-                    headers: API_CONFIG.search.headers,
+                    headers: {
+                        ...(API_CONFIG.search.headers || {}),
+                        'X-LibreTV-Soft-Error': '1',
+                    },
                     signal: controller.signal
                 });
                 
@@ -46,18 +49,32 @@ async function handleApiRequest(url) {
                     throw new Error('登录状态已失效，请重新登录');
                 }
                 if (!response.ok) {
-                    throw new Error(`API请求失败: ${response.status}`);
+                    return JSON.stringify({ code: 200, list: [] });
                 }
                 
-                const data = await response.json();
+                const rawText = (await response.text()).trim().replace(/^\uFEFF/, '');
+                if (!rawText || (rawText[0] !== '{' && rawText[0] !== '[')) {
+                    return JSON.stringify({ code: 200, list: [] });
+                }
+                let data = null;
+                try {
+                    data = JSON.parse(rawText);
+                } catch {
+                    return JSON.stringify({ code: 200, list: [] });
+                }
                 
-                // 检查JSON格式的有效性
-                if (!data || !Array.isArray(data.list)) {
-                    throw new Error('API返回的数据格式无效');
+                // 检查JSON格式的有效性或软代理错误
+                if (!data || data._proxyError || !Array.isArray(data.list)) {
+                    return JSON.stringify({ code: 200, list: [] });
+                }
+
+                let list = data.list;
+                if (Number(data.pagecount || 1) > 100 && typeof filterCatalogDumpItems === 'function') {
+                    list = filterCatalogDumpItems(list, searchQuery);
                 }
                 
                 // 添加源信息到每个结果
-                data.list.forEach(item => {
+                list.forEach(item => {
                     item.source_name = source === 'custom' ? '自定义源' : API_SITES[source].name;
                     item.source_code = source;
                     // 对于自定义源，添加API URL信息
@@ -68,7 +85,7 @@ async function handleApiRequest(url) {
                 
                 return JSON.stringify({
                     code: 200,
-                    list: data.list || [],
+                    list: list || [],
                 });
             } catch (fetchError) {
                 clearTimeout(timeoutId);

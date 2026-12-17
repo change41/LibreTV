@@ -307,13 +307,16 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
 
     const parsedTarget = new URL(targetUrl);
     const isDouban = /(?:^|\.)douban(?:io)?\.com$/i.test(parsedTarget.hostname);
+    const softErrorMode = req.headers['x-libretv-soft-error'] === '1' || req.query._soft === '1';
+    const isVodApi =
+      /\/api\.php\/provide\/vod/i.test(targetUrl) || /[?&]ac=(?:list|videolist|detail)/i.test(targetUrl);
     const isImage =
       /(?:^|\.)doubanio\.com$/i.test(parsedTarget.hostname) ||
       /\.(?:jpg|jpeg|png|gif|webp|bmp|tiff|svg|avif|heic|ico)(?:\?|$)/i.test(targetUrl);
     const upstreamReferer = isDouban ? 'https://movie.douban.com/' : `${parsedTarget.origin}/`;
     const upstreamAccept = isImage
       ? 'image/avif,image/webp,image/apng,image/jpeg,image/*,*/*;q=0.8'
-      : isDouban
+      : isDouban || isVodApi
         ? 'application/json, text/plain, */*'
         : '*/*';
 
@@ -329,19 +332,37 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       try {
         const upstreamHeaders = {
           'User-Agent': config.userAgent,
-          Referer: upstreamReferer,
           Accept: upstreamAccept,
           'Accept-Language': req.headers['accept-language'] || 'zh-CN,zh;q=0.9,en;q=0.8',
         };
+        if (!isVodApi || isDouban) {
+          upstreamHeaders.Referer = upstreamReferer;
+        }
         if (!isImage && !isDouban && req.headers.range) {
           upstreamHeaders.Range = req.headers.range;
         }
-        const resUpstream = await fetch(targetUrl, {
+        let resUpstream = await fetch(targetUrl, {
           method: 'GET',
           redirect: 'follow',
           signal: AbortSignal.timeout(config.timeout),
           headers: upstreamHeaders,
         });
+        if (resUpstream.status === 403 && isVodApi) {
+          const retryRes = await fetch(targetUrl, {
+            method: 'GET',
+            redirect: 'follow',
+            signal: AbortSignal.timeout(config.timeout),
+            headers: {
+              'User-Agent': config.userAgent,
+              Referer: upstreamReferer,
+              Accept: '*/*',
+              'Accept-Language': req.headers['accept-language'] || 'zh-CN,zh;q=0.9,en;q=0.8',
+            },
+          });
+          if (retryRes.ok || retryRes.status !== 403) {
+            resUpstream = retryRes;
+          }
+        }
         return resUpstream;
       } catch (error) {
         const causeCode = error?.cause?.code || error?.code || '';
@@ -355,6 +376,17 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
     };
 
     const response = await makeRequest();
+
+    if (softErrorMode && !response.ok && response.status !== 206) {
+      return res.status(200).set('Cache-Control', 'no-store').json({
+        code: 0,
+        list: [],
+        _proxyError: {
+          status: response.status,
+          message: `上游返回 HTTP ${response.status}`,
+        },
+      });
+    }
 
     const configuredFilteredHeaders = (
       process.env.FILTERED_HEADERS ||
@@ -429,7 +461,18 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
     }
     log(`代理上游不可达 [${normalizedCode}]: ${detail} | 目标URL: ${targetUrl}`);
     if (!res.headersSent) {
-      res.status(502).json({
+      if (req.headers['x-libretv-soft-error'] === '1' || req.query._soft === '1') {
+        return res.status(200).set('Cache-Control', 'no-store').json({
+          code: 0,
+          list: [],
+          _proxyError: {
+            status: normalizedCode === 'TIMEOUT' ? 504 : 502,
+            code: normalizedCode,
+            message: detail,
+          },
+        });
+      }
+      res.status(normalizedCode === 'TIMEOUT' ? 504 : 502).json({
         success: false,
         code: normalizedCode,
         error: detail,

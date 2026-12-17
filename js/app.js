@@ -539,12 +539,13 @@ function setupEventListeners() {
 
         // 关闭历史记录面板
         const historyPanel = document.querySelector('#historyPanel.show');
-        const historyButton = document.querySelector('#historyPanel .close-btn');
+        const historyBtnWrap = document.getElementById('historyBtnWrap');
 
-        if (historyPanel && historyButton &&
+        if (historyPanel &&
             !historyPanel.contains(e.target) &&
-            !historyButton.contains(e.target)) {
+            (!historyBtnWrap || !historyBtnWrap.contains(e.target))) {
             historyPanel.classList.remove('show');
+            historyPanel.setAttribute('aria-hidden', 'true');
         }
     });
 

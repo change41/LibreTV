@@ -252,9 +252,10 @@ function toggleHistory(e) {
 
     const panel = document.getElementById('historyPanel');
     if (panel) {
-        panel.classList.toggle('show');
+        const isOpen = panel.classList.toggle('show');
+        panel.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
 
-        if (panel.classList.contains('show')) {
+        if (isOpen) {
             loadViewingHistory();
         }
 

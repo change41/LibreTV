@@ -1747,6 +1747,35 @@ async function refreshCachedSpeedsIfStale() {
     }
 }
 
+function normalizePlayerTitleForMatch(value) {
+    return String(value || '')
+        .toLowerCase()
+        .replace(/[\s·•:：\-_.,，。!！?？()（）【】[\]《》'"`]/g, '');
+}
+
+function findMatchingSidebarResource(items, searchTitle) {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const rawTarget = String(searchTitle || '').trim();
+    if (!rawTarget) return null;
+
+    const exact = items.find((res) => String(res?.vod_name || '').trim() === rawTarget);
+    if (exact) return exact;
+
+    const normTarget = normalizePlayerTitleForMatch(rawTarget);
+    if (!normTarget) return null;
+
+    const normExact = items.find((res) => normalizePlayerTitleForMatch(res?.vod_name) === normTarget);
+    if (normExact) return normExact;
+
+    return (
+        items.find((res) => {
+            const normName = normalizePlayerTitleForMatch(res?.vod_name);
+            if (!normName || normName.length < 2) return false;
+            return normName.includes(normTarget) || (normTarget.length >= 2 && normTarget.includes(normName));
+        }) || null
+    );
+}
+
 async function loadAvailableResourcesSidebar() {
     const token = ++availableSourcesLoadToken;
     const urlParams = new URLSearchParams(window.location.search);
@@ -1789,19 +1818,21 @@ async function loadAvailableResourcesSidebar() {
     await Promise.all(
         activeList.map(async (sourceKey) => {
             if (sourceKey === currentSourceCode) return;
+            const cachedMeta = getSourceCachedSpeedMeta(sourceKey);
+            if (cachedMeta?.checkOk === false) return;
             try {
-                const queryResult = await searchByAPIAndKeyWord(sourceKey, searchTitle);
+                const queryResult = await searchByAPIAndKeyWord(sourceKey, searchTitle, { maxPages: 1 });
                 if (token !== availableSourcesLoadToken || !Array.isArray(queryResult) || queryResult.length === 0) {
                     return;
                 }
-                const exact = queryResult.find((res) => res.vod_name === searchTitle) || queryResult[0];
-                if (!exact || !exact.vod_id) return;
+                const matched = findMatchingSidebarResource(queryResult, searchTitle);
+                if (!matched || !matched.vod_id) return;
                 entriesMap.set(sourceKey, {
                     sourceKey,
                     sourceName: resolveResourceDisplayName(sourceKey),
-                    vodId: exact.vod_id,
-                    remarks: exact.vod_remarks || exact.type_name || '',
-                    speedMeta: getSourceCachedSpeedMeta(sourceKey),
+                    vodId: matched.vod_id,
+                    remarks: matched.vod_remarks || matched.type_name || '',
+                    speedMeta: cachedMeta,
                 });
                 renderAvailableSourcesRows(Array.from(entriesMap.values()), currentSourceCode, currentVideoId, true);
             } catch {
