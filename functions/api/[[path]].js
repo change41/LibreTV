@@ -56,7 +56,10 @@ export async function onRequest(context) {
   ) {
     lastSweepTriggerAt = now;
     context.waitUntil(
-      runSourceHealthCheckSweep(env.DB, env.LIBRETV_PROXY_KV || null, { force: false }).catch(() => {})
+      runSourceHealthCheckSweep(env.DB, env.LIBRETV_PROXY_KV || null, {
+        force: false,
+        maxBatchSize: 10,
+      }).catch(() => {})
     );
   }
 

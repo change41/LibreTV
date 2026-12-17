@@ -125,7 +125,10 @@ export default {
       const isReadonlyBootstrap = pathname === '/api/auth/status' || pathname === '/api/auth/me';
       if (!isReadonlyBootstrap && ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(
-          runSourceHealthCheckSweep(env.DB, env.LIBRETV_PROXY_KV || null, { force: false }).catch(() => {})
+          runSourceHealthCheckSweep(env.DB, env.LIBRETV_PROXY_KV || null, {
+            force: false,
+            maxBatchSize: 10,
+          }).catch(() => {})
         );
       }
 
@@ -172,8 +175,9 @@ export default {
     if (!env.DB) return;
     const task = runSourceHealthCheckSweep(env.DB, env.LIBRETV_PROXY_KV || null, {
       force: true,
-      concurrency: 5,
+      concurrency: 4,
       timeoutMs: 5000,
+      maxBatchSize: 10,
     }).catch((err) => {
       console.error('[Workers Cron] 定时测速巡检异常:', err);
     });

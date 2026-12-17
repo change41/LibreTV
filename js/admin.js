@@ -17,7 +17,8 @@
 
   const AUTH_CACHE_KEY = 'libretv_auth_cache_v1';
   const AUTH_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-  const ASYNC_SYNC_DEBOUNCE_MS = 800;
+  const ASYNC_SYNC_DEBOUNCE_MS = 400;
+  const HEALTH_CHECK_CHUNK_SIZE = 10;
   const DEFAULT_SOURCE_TAG = '默认';
 
   const state = {
@@ -41,8 +42,11 @@
     logTotal: 0,
   };
 
-  // Coalesced async queues for admin settings & source enable toggles
+  // Coalesced serialized async queues for admin settings & source enable toggles
   const pendingSourceStateMap = new Map();
+  const inFlightSourceStateMap = new Map();
+  let sourceStateFlushInFlight = false;
+  let sourceLoadSeq = 0;
   let pendingSourceStateTimer = null;
   let pendingSettingsTimer = null;
   let settingsStatusHideTimer = null;
@@ -1132,7 +1136,55 @@
   }
 
   // ---- Tab 4: Data Sources ----
+  function overlayPendingSourceStates(items) {
+    if (!Array.isArray(items)) return [];
+    if (inFlightSourceStateMap.size === 0 && pendingSourceStateMap.size === 0) {
+      return items;
+    }
+    return items.map((item) => {
+      const hasPending = pendingSourceStateMap.has(item.id);
+      const hasInFlight = inFlightSourceStateMap.has(item.id);
+      if (!hasPending && !hasInFlight) return item;
+      const desiredEnabled = hasPending
+        ? pendingSourceStateMap.get(item.id)
+        : inFlightSourceStateMap.get(item.id);
+      const patched = { ...item, enabled: desiredEnabled };
+      if (desiredEnabled) {
+        patched.isAutoDisabled = false;
+        patched.autoDisabledUntil = null;
+        patched.consecutiveFailures = 0;
+      }
+      return patched;
+    });
+  }
+
+  function applyHealthResultsToMemory(results) {
+    if (!Array.isArray(results) || results.length === 0) return;
+    const byId = new Map(results.map((r) => [r.id, r]));
+    const applyPatch = (list) => {
+      list.forEach((src) => {
+        const r = byId.get(src.id);
+        if (!r) return;
+        src.lastCheckOk = Boolean(r.ok);
+        src.lastLatencyMs = r.latencyMs ?? src.lastLatencyMs;
+        src.lastStatusCode = r.statusCode ?? src.lastStatusCode;
+        src.lastCheckedAt = r.checkedAt || Date.now();
+        src.lastError = r.ok ? '' : (r.error || src.lastError || '');
+        src.lastErrorDetail = r.ok ? null : (r.diagnostics || null);
+        if (Number.isFinite(r.consecutiveFailures)) src.consecutiveFailures = r.consecutiveFailures;
+        if (r.autoDisabledUntil !== undefined) src.autoDisabledUntil = r.autoDisabledUntil;
+        src.isAutoDisabled = Boolean(!r.enabled && r.autoDisabledUntil && r.autoDisabledUntil > Date.now());
+        if (!pendingSourceStateMap.has(src.id) && !inFlightSourceStateMap.has(src.id) && typeof r.enabled === 'boolean') {
+          src.enabled = r.enabled;
+        }
+      });
+    };
+    applyPatch(state.sources);
+    applyPatch(state.allSources);
+  }
+
   async function loadSources() {
+    const reqSeq = ++sourceLoadSeq;
     const search = document.getElementById('sourceSearchInput').value.trim();
     const params = new URLSearchParams();
     if (search) params.set('search', search);
@@ -1141,19 +1193,23 @@
 
     try {
       const data = await apiRequest(`/api/admin/sources?${params.toString()}`);
-      state.sources = data.items || [];
+      if (reqSeq !== sourceLoadSeq) return;
+      const mergedItems = overlayPendingSourceStates(data.items || []);
+      state.sources = mergedItems;
       if (Array.isArray(data.availableTags)) {
         state.availableTags = data.availableTags;
       }
       if (!search && state.sourceFilter === 'all' && !state.sourceTagFilter) {
-        state.allSources = data.items || [];
+        state.allSources = mergedItems.map((s) => ({ ...s }));
       }
       state.healthStatus = data.healthStatus || null;
       populateSourceTagFilter();
       renderSourceHealthBanner();
       renderSourcesTable();
     } catch (err) {
-      showToast(err.message, 'error');
+      if (reqSeq === sourceLoadSeq) {
+        showToast(err.message, 'error');
+      }
     }
   }
 
@@ -1387,14 +1443,16 @@
               <input type="checkbox" data-select-source="${escapeHtml(src.id)}" ${isSelected ? 'checked' : ''} aria-label="选择 ${escapeHtml(src.name)}">
             </td>
             <td>
-              <div class="font-medium text-slate-100">${escapeHtml(src.name)}</div>
-              <div class="text-xs text-dim tabular-nums">${escapeHtml(src.code)}${src.isBuiltin ? ' · 内置' : ' · 自定义'}</div>
+              <div class="source-name-cell font-medium text-slate-100" title="${escapeHtml(src.name)}">${escapeHtml(src.name)}</div>
+              <div class="source-name-cell text-xs text-dim tabular-nums" title="${escapeHtml(src.code)}">${escapeHtml(src.code)}${src.isBuiltin ? ' · 内置' : ' · 自定义'}</div>
             </td>
-            <td class="max-w-[210px]">
+            <td class="max-w-[180px]">
               <div class="text-xs ${src.isAdult ? 'text-danger' : 'text-muted-soft'} whitespace-nowrap">${src.isAdult ? '成人源' : '普通源'}</div>
               <div class="mt-1 flex flex-wrap gap-1">${tagsHtml}</div>
             </td>
-            <td class="text-xs text-muted-soft font-mono max-w-[240px] truncate" title="${escapeHtml(src.apiUrl)}">${escapeHtml(src.apiUrl)}</td>
+            <td class="text-xs text-muted-soft font-mono">
+              <div class="source-url-cell" title="${escapeHtml(src.apiUrl)}">${escapeHtml(src.apiUrl)}</div>
+            </td>
             <td class="num-col text-muted-soft tabular-nums">${src.sortOrder}</td>
             <td class="text-xs">${checkHtml}</td>
             <td>
@@ -1404,7 +1462,7 @@
                 <span class="toggle-thumb"></span>
               </label>
             </td>
-            <td class="text-right whitespace-nowrap">
+            <td class="text-right whitespace-nowrap source-actions-col">
               ${src.isAutoDisabled ? `<button type="button" class="btn-text text-ok" data-restore-source="${escapeHtml(src.id)}">解除禁用</button>` : ''}
               <button type="button" class="btn-text" data-test-source="${escapeHtml(src.id)}">测试</button>
               <button type="button" class="btn-text" data-edit-source="${escapeHtml(src.id)}">编辑</button>
@@ -1417,19 +1475,25 @@
     updateSourceSelectionBar();
   }
 
-  function queueSourceStateToggle(sourceId, enabled) {
-    // Immediate optimistic update in memory
-    const src = state.sources.find((s) => s.id === sourceId);
-    if (src) {
+  function applyLocalSourceToggleInMemory(sourceId, enabled) {
+    [state.sources, state.allSources].forEach((list) => {
+      const src = list.find((s) => s.id === sourceId);
+      if (!src) return;
       src.enabled = enabled;
       if (enabled) {
         src.isAutoDisabled = false;
         src.autoDisabledUntil = null;
         src.consecutiveFailures = 0;
       }
-    }
+    });
+  }
+
+  function queueSourceStateToggle(sourceId, enabled) {
+    // Immediate optimistic update in memory (never re-renders table so rapid clicks never bounce)
+    applyLocalSourceToggleInMemory(sourceId, enabled);
     pendingSourceStateMap.set(sourceId, enabled);
-    setSourcesAsyncStatus(`待同步 ${pendingSourceStateMap.size} 项状态变更...`, 'syncing');
+    const totalPending = pendingSourceStateMap.size + inFlightSourceStateMap.size;
+    setSourcesAsyncStatus(`待同步 ${totalPending} 项状态变更...`, 'syncing');
 
     if (pendingSourceStateTimer) clearTimeout(pendingSourceStateTimer);
     pendingSourceStateTimer = setTimeout(() => {
@@ -1440,9 +1504,19 @@
 
   async function flushPendingSourceStateChanges({ keepalive = false } = {}) {
     if (pendingSourceStateMap.size === 0) return;
+    // Serialize flushes so out-of-order responses can NEVER bounce switches back
+    if (sourceStateFlushInFlight && !keepalive) return;
+
     const changes = Array.from(pendingSourceStateMap.entries()).map(([id, enabled]) => ({ id, enabled }));
     pendingSourceStateMap.clear();
-    setSourcesAsyncStatus(`正在同步 ${changes.length} 项更改...`, 'syncing');
+
+    if (!keepalive) {
+      sourceStateFlushInFlight = true;
+      inFlightSourceStateMap.clear();
+      changes.forEach(({ id, enabled }) => inFlightSourceStateMap.set(id, enabled));
+    }
+
+    setSourcesAsyncStatus(`正在异步同步 ${changes.length} 项更改...`, 'syncing');
 
     try {
       const res = await apiRequest('/api/admin/sources/batch', {
@@ -1450,19 +1524,43 @@
         body: { action: 'patch_states', changes },
         keepalive,
       });
+
       if (!keepalive && Array.isArray(res.items)) {
-        // Re-apply only if filter is 'all', otherwise keep current filtered view updated in-place
-        if (state.sourceFilter === 'all' && !document.getElementById('sourceSearchInput')?.value.trim()) {
-          state.sources = res.items;
-          renderSourcesTable();
-        }
+        // Merge server truth while strictly preserving any newer user clicks made during the request
+        const mergedAll = overlayPendingSourceStates(res.items);
+        state.allSources = mergedAll;
+        const byId = new Map(mergedAll.map((item) => [item.id, item]));
+        state.sources = state.sources.map((existing) => {
+          const latest = byId.get(existing.id);
+          if (!latest) return existing;
+          // Preserve checkbox state if user clicked again while request was in flight
+          if (pendingSourceStateMap.has(existing.id)) {
+            return { ...latest, enabled: pendingSourceStateMap.get(existing.id) };
+          }
+          return latest;
+        });
       }
-      setSourcesAsyncStatus(`已同步 ${changes.length} 项更改`, 'saved');
+
+      if (!keepalive && pendingSourceStateMap.size === 0) {
+        setSourcesAsyncStatus(`已异步同步 ${changes.length} 项更改`, 'saved');
+      }
     } catch (err) {
-      setSourcesAsyncStatus('同步失败', 'error');
+      setSourcesAsyncStatus('同步失败，正在校准', 'error');
       if (!keepalive) {
         showToast(err.message || '同步数据源状态失败', 'error');
+        inFlightSourceStateMap.clear();
+        sourceStateFlushInFlight = false;
         loadSources();
+        return;
+      }
+    } finally {
+      if (!keepalive) {
+        inFlightSourceStateMap.clear();
+        sourceStateFlushInFlight = false;
+        // If user toggled more switches while this request was in flight, drain them next!
+        if (pendingSourceStateMap.size > 0 && !pendingSourceStateTimer) {
+          flushPendingSourceStateChanges();
+        }
       }
     }
   }
@@ -1508,14 +1606,52 @@
       isAdult: document.getElementById('sourceFormIsAdult').checked,
     };
 
+    if (editId) {
+      // Optimistic async update for editing an existing source
+      const updateLocal = (list) => {
+        const target = list.find((s) => s.id === editId);
+        if (!target) return;
+        target.name = payload.name;
+        target.apiUrl = payload.apiUrl;
+        target.detailUrl = payload.detailUrl;
+        target.tags = payload.tags;
+        target.sortOrder = payload.sortOrder;
+        target.enabled = payload.enabled;
+        target.isAdult = payload.isAdult;
+      };
+      updateLocal(state.sources);
+      updateLocal(state.allSources);
+      pendingSourceStateMap.delete(editId);
+      document.getElementById('sourceModal').classList.add('hidden');
+      renderSourcesTable();
+      setSourcesAsyncStatus(`正在异步保存 ${payload.name}...`, 'syncing');
+
+      apiRequest(`/api/admin/sources/${encodeURIComponent(editId)}`, { method: 'PUT', body: payload })
+        .then((res) => {
+          if (res?.item) {
+            const syncItem = (list) => {
+              const idx = list.findIndex((s) => s.id === editId);
+              if (idx >= 0) {
+                list[idx] = overlayPendingSourceStates([res.item])[0];
+              }
+            };
+            syncItem(state.sources);
+            syncItem(state.allSources);
+          }
+          setSourcesAsyncStatus(`已同步：${payload.name}`, 'saved');
+          refreshAllSourcesCatalog();
+        })
+        .catch((err) => {
+          setSourcesAsyncStatus('保存失败，正在校准', 'error');
+          showToast(err.message || '更新数据源失败', 'error');
+          loadSources();
+        });
+      return;
+    }
+
     try {
-      if (editId) {
-        await apiRequest(`/api/admin/sources/${encodeURIComponent(editId)}`, { method: 'PUT', body: payload });
-        showToast('数据源已更新', 'success');
-      } else {
-        await apiRequest('/api/admin/sources', { method: 'POST', body: payload });
-        showToast(`已添加数据源 ${payload.name}`, 'success');
-      }
+      await apiRequest('/api/admin/sources', { method: 'POST', body: payload });
+      showToast(`已添加数据源 ${payload.name}`, 'success');
       document.getElementById('sourceModal').classList.add('hidden');
       await loadSources();
       if (state.sourceFilter !== 'all' || state.sourceTagFilter || document.getElementById('sourceSearchInput')?.value.trim()) {
@@ -2073,18 +2209,58 @@
     });
 
     async function runBatchSource(action, label, extraBody = {}) {
+      const idSet = new Set(Array.isArray(extraBody.ids) ? extraBody.ids : []);
+
+      // Optimistic immediate UI update for all batch operations
+      if (action === 'enable_selected' || action === 'disable_selected') {
+        const nextEnabled = action === 'enable_selected';
+        idSet.forEach((id) => {
+          pendingSourceStateMap.delete(id);
+          applyLocalSourceToggleInMemory(id, nextEnabled);
+        });
+        renderSourcesTable();
+      } else if (action === 'set_tags_selected' && Array.isArray(extraBody.tags)) {
+        [state.sources, state.allSources].forEach((list) => {
+          list.forEach((s) => {
+            if (idSet.has(s.id)) s.tags = [...extraBody.tags];
+          });
+        });
+        renderSourcesTable();
+      } else if (action === 'delete_selected') {
+        idSet.forEach((id) => {
+          pendingSourceStateMap.delete(id);
+          state.selectedSourceIds.delete(id);
+        });
+        state.sources = state.sources.filter((s) => !idSet.has(s.id));
+        state.allSources = state.allSources.filter((s) => !idSet.has(s.id));
+        renderSourcesTable();
+      }
+
+      setSourcesAsyncStatus(`正在异步执行：${label}...`, 'syncing');
+
       try {
-        await apiRequest('/api/admin/sources/batch', { method: 'POST', body: { action, ...extraBody } });
-        showToast(`已执行：${label}`, 'success');
-        if (action === 'delete_selected') {
-          state.selectedSourceIds.clear();
+        const res = await apiRequest('/api/admin/sources/batch', { method: 'POST', body: { action, ...extraBody } });
+        if (Array.isArray(res.availableTags)) {
+          state.availableTags = res.availableTags;
+          populateSourceTagFilter();
         }
-        await loadSources();
-        if (state.sourceFilter !== 'all' || state.sourceTagFilter || document.getElementById('sourceSearchInput')?.value.trim()) {
-          refreshAllSourcesCatalog();
+        if (Array.isArray(res.items)) {
+          const mergedAll = overlayPendingSourceStates(res.items);
+          state.allSources = mergedAll;
+          const hasFilter =
+            state.sourceFilter !== 'all' ||
+            Boolean(state.sourceTagFilter) ||
+            Boolean(document.getElementById('sourceSearchInput')?.value.trim());
+          if (!hasFilter) {
+            state.sources = mergedAll.map((s) => ({ ...s }));
+            renderSourcesTable();
+          }
         }
+        setSourcesAsyncStatus(`已完成：${label}`, 'saved');
       } catch (err) {
+        setSourcesAsyncStatus('批量操作失败，正在校准', 'error');
         showToast(err.message, 'error');
+        loadSources();
       }
     }
 
@@ -2353,14 +2529,69 @@
     document.getElementById('runHealthCheckAllBtn').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       const originalText = btn.textContent;
-      btn.textContent = '全量测速中...';
       btn.disabled = true;
       try {
-        const res = await apiRequest('/api/admin/sources/health-check', { method: 'POST', body: {} });
-        const sum = res.summary || {};
+        // Flush any pending toggle changes first so enabled list is accurate
+        if (pendingSourceStateTimer) {
+          clearTimeout(pendingSourceStateTimer);
+          pendingSourceStateTimer = null;
+        }
+        if (pendingSourceStateMap.size > 0) {
+          await flushPendingSourceStateChanges();
+        }
+
+        const catalog = getCatalogSources();
+        const enabledIds = catalog.filter((s) => s.enabled).map((s) => s.id);
+        if (enabledIds.length === 0) {
+          showToast('当前没有已启用的数据源需要测速', 'warning');
+          return;
+        }
+
+        // Chunk requests (10 sources/batch) so Cloudflare Workers never hits its 50-subrequest limit
+        const chunks = [];
+        for (let i = 0; i < enabledIds.length; i += HEALTH_CHECK_CHUNK_SIZE) {
+          chunks.push(enabledIds.slice(i, i + HEALTH_CHECK_CHUNK_SIZE));
+        }
+
+        const totals = { checked: 0, passed: 0, failed: 0, autoDisabled: 0, recovered: 0 };
+        let lastHealthStatus = null;
+
+        for (let i = 0; i < chunks.length; i++) {
+          const chunk = chunks[i];
+          const isLast = i === chunks.length - 1;
+          btn.textContent = `全量测速中 (${Math.min((i + 1) * HEALTH_CHECK_CHUNK_SIZE, enabledIds.length)}/${enabledIds.length})...`;
+
+          const res = await apiRequest('/api/admin/sources/health-check', {
+            method: 'POST',
+            body: {
+              ids: chunk,
+              finalize: isLast,
+              aggregateSummary: isLast ? { ...totals } : undefined,
+            },
+          });
+
+          const sum = res.summary || {};
+          totals.checked += Number(sum.checked || 0);
+          totals.passed += Number(sum.passed || 0);
+          totals.failed += Number(sum.failed || 0);
+          totals.autoDisabled += Number(sum.autoDisabled || 0);
+          totals.recovered += Number(sum.recovered || 0);
+          if (res.healthStatus) lastHealthStatus = res.healthStatus;
+
+          if (Array.isArray(sum.results) && sum.results.length > 0) {
+            applyHealthResultsToMemory(sum.results);
+            renderSourcesTable();
+          }
+        }
+
+        if (lastHealthStatus) {
+          state.healthStatus = lastHealthStatus;
+          renderSourceHealthBanner();
+        }
+
         showToast(
-          `巡检完成：共检测 ${sum.checked ?? 0} 个源，正常 ${sum.passed ?? 0}，失败 ${sum.failed ?? 0}${sum.autoDisabled ? `，已自动禁用 ${sum.autoDisabled} 个` : ''}${sum.recovered ? `，已自动恢复 ${sum.recovered} 个` : ''}`,
-          sum.autoDisabled ? 'warning' : 'success'
+          `巡检完成：共检测 ${totals.checked} 个源，正常 ${totals.passed}，失败 ${totals.failed}${totals.autoDisabled ? `，已自动禁用 ${totals.autoDisabled} 个` : ''}${totals.recovered ? `，已自动恢复 ${totals.recovered} 个` : ''}`,
+          totals.autoDisabled ? 'warning' : 'success'
         );
         await loadSources();
       } catch (err) {
@@ -2435,11 +2666,27 @@
       if (!ids.length) return;
       const btn = e.currentTarget;
       const orig = btn.textContent;
-      btn.textContent = '批量测速中...';
       btn.disabled = true;
       try {
-        const res = await apiRequest('/api/admin/sources/batch-test', { method: 'POST', body: { ids } });
-        showToast(`批量测速完成：共 ${res.checked} 个，正常 ${res.passed}，失败 ${res.failed}`, res.failed ? 'warning' : 'success');
+        const chunks = [];
+        for (let i = 0; i < ids.length; i += HEALTH_CHECK_CHUNK_SIZE) {
+          chunks.push(ids.slice(i, i + HEALTH_CHECK_CHUNK_SIZE));
+        }
+        let checked = 0;
+        let passed = 0;
+        let failed = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          btn.textContent = `测速中 (${Math.min((i + 1) * HEALTH_CHECK_CHUNK_SIZE, ids.length)}/${ids.length})...`;
+          const res = await apiRequest('/api/admin/sources/batch-test', { method: 'POST', body: { ids: chunks[i] } });
+          checked += Number(res.checked || 0);
+          passed += Number(res.passed || 0);
+          failed += Number(res.failed || 0);
+          if (Array.isArray(res.results) && res.results.length > 0) {
+            applyHealthResultsToMemory(res.results);
+            renderSourcesTable();
+          }
+        }
+        showToast(`批量测速完成：共 ${checked} 个，正常 ${passed}，失败 ${failed}`, failed ? 'warning' : 'success');
         await loadSources();
       } catch (err) {
         showToast(err.message || '批量测速失败', 'error');
@@ -2530,16 +2777,23 @@
       if (restoreBtn) {
         const sourceId = restoreBtn.dataset.restoreSource;
         const src = state.sources.find((s) => s.id === sourceId);
-        try {
-          await apiRequest(`/api/admin/sources/${encodeURIComponent(sourceId)}`, {
-            method: 'PUT',
-            body: { enabled: true, resetHealth: true },
+        pendingSourceStateMap.delete(sourceId);
+        applyLocalSourceToggleInMemory(sourceId, true);
+        renderSourcesTable();
+        setSourcesAsyncStatus(`正在解除禁用 ${src?.name || '数据源'}...`, 'syncing');
+
+        apiRequest(`/api/admin/sources/${encodeURIComponent(sourceId)}`, {
+          method: 'PUT',
+          body: { enabled: true, resetHealth: true },
+        })
+          .then(() => {
+            setSourcesAsyncStatus(`已解除禁用：${src?.name || '数据源'}`, 'saved');
+          })
+          .catch((err) => {
+            setSourcesAsyncStatus('解除禁用失败', 'error');
+            showToast(err.message, 'error');
+            loadSources();
           });
-          showToast(`已手动解除 ${src?.name || '数据源'} 的自动禁用状态`, 'success');
-          await loadSources();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
         return;
       }
 
@@ -2583,14 +2837,23 @@
       if (delBtn) {
         const src = state.sources.find((s) => s.id === delBtn.dataset.deleteSource);
         if (!src) return;
-        try {
-          await apiRequest(`/api/admin/sources/${encodeURIComponent(src.id)}`, { method: 'DELETE' });
-          state.selectedSourceIds.delete(src.id);
-          showToast(`已删除数据源 ${src.name}`, 'success');
-          loadSources();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
+        // Optimistic immediate removal + async background delete
+        pendingSourceStateMap.delete(src.id);
+        state.selectedSourceIds.delete(src.id);
+        state.sources = state.sources.filter((s) => s.id !== src.id);
+        state.allSources = state.allSources.filter((s) => s.id !== src.id);
+        renderSourcesTable();
+        setSourcesAsyncStatus(`正在异步删除 ${src.name}...`, 'syncing');
+
+        apiRequest(`/api/admin/sources/${encodeURIComponent(src.id)}`, { method: 'DELETE' })
+          .then(() => {
+            setSourcesAsyncStatus(`已删除：${src.name}`, 'saved');
+          })
+          .catch((err) => {
+            setSourcesAsyncStatus('删除失败，正在校准', 'error');
+            showToast(err.message, 'error');
+            loadSources();
+          });
       }
     });
 

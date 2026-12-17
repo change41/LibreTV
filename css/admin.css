@@ -102,7 +102,7 @@
 
 .admin-content {
   padding: 24px;
-  max-width: 1360px;
+  max-width: 1520px;
   width: 100%;
   margin: 0 auto;
   flex: 1;
@@ -331,6 +331,37 @@
   color: var(--text-muted);
 }
 
+/* Data Sources filter & search row */
+.source-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  flex: 1 1 320px;
+  max-width: 440px;
+  min-width: 0;
+}
+
+.source-filter-bar #sourceTagFilter {
+  width: 140px;
+  min-width: 130px;
+  max-width: 180px;
+  flex: 0 0 auto;
+}
+
+.source-filter-bar #sourceSearchInput {
+  width: auto;
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
+@media (max-width: 768px) {
+  .source-filter-bar {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+}
+
 .field-label {
   display: block;
   font-size: 13px;
@@ -353,7 +384,7 @@
 
 .data-table th {
   text-align: left;
-  padding: 11px 16px;
+  padding: 10px 12px;
   font-weight: 600;
   font-size: 12px;
   color: var(--text-secondary);
@@ -367,11 +398,38 @@
 }
 
 .data-table td {
-  padding: 11px 16px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border-hairline);
   color: var(--text-primary);
   vertical-align: middle;
   white-space: nowrap;
+}
+
+.source-name-cell {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-url-cell {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.data-table th.source-actions-col,
+.data-table td.source-actions-col {
+  position: sticky;
+  right: 0;
+  background-color: var(--bg-surface);
+  box-shadow: -8px 0 12px -8px rgba(3, 7, 18, 0.7);
+  z-index: 2;
+}
+
+.data-table tbody tr:hover td.source-actions-col {
+  background-color: var(--bg-surface-hover);
 }
 
 .data-table td.cell-wrap {
