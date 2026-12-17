@@ -512,7 +512,7 @@
     }
 
     if (visibleSources.length === 0) {
-      sourcePickerList.innerHTML = '<div class="text-xs text-slate-500 py-1">暂无可用数据源</div>';
+      sourcePickerList.innerHTML = '<div class="col-span-2 text-xs text-slate-500 py-1">暂无可用数据源</div>';
       return;
     }
 
@@ -523,8 +523,8 @@
           ? '<span class="text-[10px] px-1 py-0.2 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 shrink-0">成人</span>'
           : '';
         return `
-          <label class="flex items-center gap-2 text-xs ${canPickSources ? 'text-slate-300 cursor-pointer hover:text-slate-100' : 'text-slate-400 cursor-not-allowed opacity-80'} py-1">
-            <input type="checkbox" data-delegated-source="${escapeHtml(src.code)}" ${isChecked ? 'checked' : ''} ${canPickSources ? '' : 'disabled'}>
+          <label class="flex items-center gap-1.5 min-w-0 text-xs ${canPickSources ? 'text-slate-300 cursor-pointer hover:text-slate-100' : 'text-slate-400 cursor-not-allowed opacity-80'} py-1" title="${escapeHtml(src.name)}">
+            <input type="checkbox" class="shrink-0" data-delegated-source="${escapeHtml(src.code)}" ${isChecked ? 'checked' : ''} ${canPickSources ? '' : 'disabled'}>
             <span class="truncate flex-1 min-w-0">${escapeHtml(src.name)}</span>
             ${adultMark}
           </label>`;
