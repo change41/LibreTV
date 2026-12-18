@@ -777,14 +777,12 @@
               <div class="text-sm font-medium text-slate-200">${escapeHtml(meta.label)}</div>
               <div class="text-xs text-dim">${escapeHtml(meta.description)}</div>
             </div>
-            <div class="md:col-span-3">
+            <div class="md:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
               <select class="field-select text-xs" data-user-override-val="${escapeHtml(key)}" aria-label="${escapeHtml(meta.label)} 开关默认值">
                 <option value="inherit" ${valState === 'inherit' ? 'selected' : ''}>状态：继承权限组</option>
                 <option value="on" ${valState === 'on' ? 'selected' : ''}>状态：默认开启</option>
                 <option value="off" ${valState === 'off' ? 'selected' : ''}>状态：默认关闭</option>
               </select>
-            </div>
-            <div class="md:col-span-4">
               <select class="field-select text-xs" data-user-override-del="${escapeHtml(key)}" aria-label="${escapeHtml(meta.label)} 自控权限">
                 <option value="inherit" ${delState === 'inherit' ? 'selected' : ''}>自控权：继承权限组</option>
                 <option value="allow" ${delState === 'allow' ? 'selected' : ''}>自控权：开放给该用户自控</option>

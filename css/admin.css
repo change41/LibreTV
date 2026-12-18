@@ -331,6 +331,12 @@
   color: var(--text-muted);
 }
 
+#userRoleFilter,
+#userGroupFilter {
+  width: 160px;
+  flex: 0 0 auto;
+}
+
 /* Data Sources filter & search row */
 .source-filter-bar {
   display: flex;
