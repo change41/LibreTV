@@ -8,6 +8,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 
 import { getLocalDatabase } from './lib/db.mjs';
+import { initRedisKvFromEnv } from './lib/redis-kv.mjs';
 import { handleApiRoute } from './lib/router.mjs';
 import { extractSessionToken } from './lib/auth.mjs';
 import { getSessionUser, runSourceHealthCheckSweep } from './lib/admin-service.mjs';
@@ -129,8 +130,29 @@ app.use((req, res, next) => {
   next();
 });
 
-// Initialize D1-compatible local SQLite database
+// Initialize D1-compatible local SQLite database & optional Redis KV cache
 const dbPromise = getLocalDatabase(process.env.SQLITE_DB_PATH);
+const redisKv = initRedisKvFromEnv(process.env, console);
+
+// Lightweight container / load-balancer health check endpoint
+app.get('/healthz', async (_req, res) => {
+  try {
+    const db = await dbPromise;
+    await db.prepare('SELECT 1 AS ok').first();
+    const redisStatus = redisKv ? (redisKv.isConnected() ? 'connected' : redisKv.getStatus()) : 'disabled';
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      sqlite: 'ok',
+      redis: redisStatus,
+    });
+  } catch (err) {
+    return res.status(503).json({
+      ok: false,
+      error: err?.message || 'database unavailable',
+    });
+  }
+});
 
 // Helper: convert Express req -> standard Fetch Request for unified router
 async function expressToFetchRequest(req) {
@@ -171,17 +193,26 @@ app.all(/^\/api\/.*/, async (req, res) => {
     const clientIp = req.ip || req.socket?.remoteAddress || '';
     const userAgent = req.headers['user-agent'] || '';
 
+    const redisConnected = Boolean(redisKv && redisKv.isConnected());
     const response = await handleApiRoute(fetchReq, {
       db,
-      kv: null,
+      kv: redisKv,
       env: process.env,
       clientIp,
       userAgent,
       storageMeta: {
-        engine: 'SQLite (Cloudflare D1 兼容引擎)',
-        kvCacheEnabled: false,
-        description:
-          '本地运行于 Node SQLite D1 兼容层（data/libretv.db）；部署至 Cloudflare Pages 时自动切换为 Cloudflare D1 SQLite + 可选 Workers KV 缓存',
+        engine: 'SQLite（替代 Cloudflare D1）',
+        kvCacheEnabled: redisConnected,
+        kvCacheLabel: redisKv
+          ? redisConnected
+            ? 'Redis（替代 Workers KV，已连接）'
+            : 'Redis（替代 Workers KV，重连中已降级直连 SQLite）'
+          : '未配置 Redis（替代 Workers KV，当前直连 SQLite）',
+        description: redisKv
+          ? redisConnected
+            ? 'SQLite（data/libretv.db）替代 Cloudflare D1 持久化存储业务数据；Redis 替代 Workers KV 提供缓存加速'
+            : 'SQLite（data/libretv.db）替代 Cloudflare D1 持久化存储业务数据；Redis 暂未连接，已自动降级直连 SQLite'
+          : 'SQLite（data/libretv.db）替代 Cloudflare D1 持久化存储业务数据；可配置 REDIS_URL 使用 Redis 替代 Workers KV',
       },
     });
 
@@ -281,31 +312,57 @@ async function validateProxyAuth(req) {
   return { ok: false, user: null };
 }
 
-// 本地 Node 代理层豆瓣 API 1 天内存缓存（手动刷新时跳过读取并更新缓存）
-const DOUBAN_PROXY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+// 本地 Node 代理层缓存（优先使用 Redis，未连接时豆瓣接口回退至进程内存缓存；手动刷新跳过读取并回写最新数据）
+const DOUBAN_PROXY_CACHE_TTL_SEC = Math.max(86400, Number.parseInt(process.env.CACHE_TTL || '86400', 10) || 86400);
+const VOD_PROXY_CACHE_TTL_SEC = Math.max(60, Math.min(300, Number.parseInt(process.env.VOD_CACHE_TTL || '300', 10) || 300));
+const DOUBAN_PROXY_CACHE_TTL_MS = DOUBAN_PROXY_CACHE_TTL_SEC * 1000;
 const DOUBAN_PROXY_CACHE_MAX = 100;
 const doubanProxyCache = new Map();
 
-function readDoubanProxyCache(targetUrl) {
-  const entry = doubanProxyCache.get(targetUrl);
-  if (!entry) return null;
-  if (Date.now() - entry.ts >= DOUBAN_PROXY_CACHE_TTL_MS) {
-    doubanProxyCache.delete(targetUrl);
-    return null;
-  }
-  return entry;
+function proxyCacheKey(namespace, targetUrl) {
+  const digest = crypto.createHash('sha256').update(targetUrl).digest('hex');
+  return `proxy:${namespace}:${digest}`;
 }
 
-function writeDoubanProxyCache(targetUrl, body, contentType) {
-  if (doubanProxyCache.size >= DOUBAN_PROXY_CACHE_MAX) {
-    const oldestKey = doubanProxyCache.keys().next().value;
-    if (oldestKey) doubanProxyCache.delete(oldestKey);
+async function readProxyCache(namespace, targetUrl) {
+  if (redisKv && redisKv.isConnected()) {
+    const cached = await redisKv.get(proxyCacheKey(namespace, targetUrl), 'json');
+    if (cached && typeof cached.body === 'string') {
+      return cached;
+    }
   }
-  doubanProxyCache.set(targetUrl, {
-    ts: Date.now(),
-    body,
-    contentType: contentType || 'application/json; charset=utf-8',
-  });
+  if (namespace === 'douban') {
+    const entry = doubanProxyCache.get(targetUrl);
+    if (!entry) return null;
+    if (Date.now() - entry.ts >= DOUBAN_PROXY_CACHE_TTL_MS) {
+      doubanProxyCache.delete(targetUrl);
+      return null;
+    }
+    return entry;
+  }
+  return null;
+}
+
+async function writeProxyCache(namespace, targetUrl, body, contentType, ttlSec) {
+  const normalizedType = contentType || 'application/json; charset=utf-8';
+  if (redisKv && redisKv.isConnected()) {
+    await redisKv.put(
+      proxyCacheKey(namespace, targetUrl),
+      JSON.stringify({ body, contentType: normalizedType }),
+      { expirationTtl: ttlSec }
+    );
+  }
+  if (namespace === 'douban') {
+    if (doubanProxyCache.size >= DOUBAN_PROXY_CACHE_MAX) {
+      const oldestKey = doubanProxyCache.keys().next().value;
+      if (oldestKey) doubanProxyCache.delete(oldestKey);
+    }
+    doubanProxyCache.set(targetUrl, {
+      ts: Date.now(),
+      body,
+      contentType: normalizedType,
+    });
+  }
 }
 
 app.get('/proxy/:encodedUrl', async (req, res) => {
@@ -342,14 +399,16 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       /(?:^|\.)doubanio\.com$/i.test(parsedTarget.hostname) ||
       /\.(?:jpg|jpeg|png|gif|webp|bmp|tiff|svg|avif|heic|ico)(?:\?|$)/i.test(targetUrl);
 
-    // 豆瓣数据接口默认缓存 1 天，手动刷新除外
-    if (isDouban && !isImage && !noCacheMode) {
-      const cached = readDoubanProxyCache(targetUrl);
+    // 豆瓣数据接口默认缓存 1 天、VOD 采集接口在 Redis 下默认缓存 5 分钟，手动刷新除外
+    const cacheNamespace = isDouban && !isImage ? 'douban' : isVodApi && !isImage ? 'vod' : null;
+    const cacheTtlSec = cacheNamespace === 'douban' ? DOUBAN_PROXY_CACHE_TTL_SEC : VOD_PROXY_CACHE_TTL_SEC;
+    if (cacheNamespace && !noCacheMode) {
+      const cached = await readProxyCache(cacheNamespace, targetUrl);
       if (cached) {
         res.status(200);
         res.setHeader('Content-Type', cached.contentType);
         res.setHeader('Accept-Ranges', 'none');
-        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Cache-Control', `public, max-age=${cacheTtlSec}`);
         res.setHeader('X-Proxy-Cache', 'HIT');
         return res.send(cached.body);
       }
@@ -467,9 +526,16 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       }
     }
 
-    if (isDouban && !isImage && outStatus === 200) {
+    if (cacheNamespace && outStatus === 200) {
       const bodyText = await response.text();
-      writeDoubanProxyCache(targetUrl, bodyText, response.headers.get('content-type') || 'application/json; charset=utf-8');
+      await writeProxyCache(
+        cacheNamespace,
+        targetUrl,
+        bodyText,
+        response.headers.get('content-type') || 'application/json; charset=utf-8',
+        cacheTtlSec
+      );
+      res.setHeader('Cache-Control', `public, max-age=${cacheTtlSec}`);
       res.setHeader('X-Proxy-Cache', noCacheMode ? 'BYPASS' : 'MISS');
       return res.send(bodyText);
     }
@@ -563,7 +629,7 @@ app.use((req, res) => {
   res.status(404).send('页面未找到');
 });
 
-app.listen(config.port, '0.0.0.0', () => {
+const server = app.listen(config.port, '0.0.0.0', () => {
   console.log(`LibreTV 服务器运行在 http://localhost:${config.port}`);
   console.log(`管理后台地址: http://localhost:${config.port}/admin.html`);
 
@@ -571,7 +637,7 @@ app.listen(config.port, '0.0.0.0', () => {
   const triggerScheduledSweep = async () => {
     try {
       const db = await dbPromise;
-      const res = await runSourceHealthCheckSweep(db, null, { force: false });
+      const res = await runSourceHealthCheckSweep(db, redisKv, { force: false });
       if (res && !res.skipped) {
         console.log(
           `[HealthCheck] 巡检完成: 共 ${res.checked} 个，正常 ${res.passed}，失败 ${res.failed}，自动禁用 ${res.autoDisabled}，自动恢复 ${res.recovered}`
@@ -591,3 +657,27 @@ app.listen(config.port, '0.0.0.0', () => {
   const pollTimer = setInterval(triggerScheduledSweep, 60 * 1000);
   if (typeof pollTimer.unref === 'function') pollTimer.unref();
 });
+
+// Graceful container shutdown: close HTTP server, Redis & SQLite cleanly
+async function shutdown(signal) {
+  console.log(`[Server] 收到 ${signal} 信号，正在优雅退出...`);
+  server.close(async () => {
+    try {
+      if (redisKv) await redisKv.close();
+    } catch {
+      // ignore
+    }
+    try {
+      const db = await dbPromise;
+      if (db && typeof db.close === 'function') db.close();
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  });
+  const forceTimer = setTimeout(() => process.exit(1), 8000);
+  if (typeof forceTimer.unref === 'function') forceTimer.unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

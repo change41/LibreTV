@@ -578,7 +578,8 @@
 
       document.getElementById('overviewStorageEngine').textContent = s.engine || 'Cloudflare D1 (SQLite)';
       document.getElementById('overviewStorageDesc').textContent = s.description || '';
-      document.getElementById('overviewKvStatus').textContent = s.kvCacheEnabled ? '已启用 Workers KV 缓存加速' : '未绑定（直连 SQLite/D1）';
+      document.getElementById('overviewKvStatus').textContent =
+        s.kvCacheLabel || (s.kvCacheEnabled ? '已启用 Workers KV 缓存加速' : '未绑定（直连 SQLite/D1）');
       document.getElementById('overviewRetentionText').textContent = `观看历史 ${r.watchHistoryRetentionDays ?? 30} 天 · 搜索 ${r.searchLogRetentionDays ?? 7} 天`;
 
       const watchBody = document.getElementById('overviewRecentWatchBody');

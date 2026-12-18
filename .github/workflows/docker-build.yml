@@ -1,42 +1,137 @@
-name: Build LibreTV image
+name: Build and Publish Docker Image
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - master
+    tags:
+      - "v*.*.*"
+  pull_request:
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
-jobs:
-  build:
-    name: Build LibreTV image
-    runs-on: ubuntu-latest
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: true
 
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  verify:
+    name: Build, Lint & Unit Tests
+    runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set Docker image tag
-        id: set-tag
-        run: |
-          SHORT_SHA=${GITHUB_SHA::7}
-          echo "TAGS=${{ secrets.DOCKER_USERNAME }}/libretv:latest,${{ secrets.DOCKER_USERNAME }}/libretv:${SHORT_SHA}" >> $GITHUB_OUTPUT
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
 
-      - name: Set up Docker QEMU
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build assets & check syntax
+        run: npm run build && npm run lint
+
+      - name: Run unit tests
+        run: node --test lib/*.test.mjs
+
+  docker:
+    name: Build & Push Docker Image (amd64 / arm64)
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Prepare target image list
+        id: targets
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          LOWER_REPO=$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')
+          echo "ghcr_image=${REGISTRY}/${LOWER_REPO}" >> "$GITHUB_OUTPUT"
+          if [ -n "$DOCKER_USERNAME" ] && [ -n "$DOCKER_PASSWORD" ]; then
+            echo "enable_dockerhub=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "images<<EOF"
+              echo "${REGISTRY}/${LOWER_REPO}"
+              echo "${DOCKER_USERNAME}/libretv"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "enable_dockerhub=false" >> "$GITHUB_OUTPUT"
+            echo "images=${REGISTRY}/${LOWER_REPO}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to DockerHub
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional)
+        if: github.event_name != 'pull_request' && steps.targets.outputs.enable_dockerhub == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Build and push LibreTV image
-        uses: docker/build-push-action@v6.14.0
+      - name: Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.targets.outputs.images }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
-          push: true
-          tags: ${{ steps.set-tag.outputs.TAGS }}
-          platforms: linux/amd64,linux/arm64/v8,linux/arm/v7
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Generate ready-to-use docker-compose.yml artifact
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p dist-compose
+          sed "s|ghcr.io/librespark/libretv:latest|${{ steps.targets.outputs.ghcr_image }}:latest|g" docker-compose.yml > dist-compose/docker-compose.yml
+
+      - name: Upload docker-compose.yml artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-compose-sqlite-redis
+          path: dist-compose/docker-compose.yml
+          retention-days: 30

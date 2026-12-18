@@ -1,19 +1,84 @@
 services:
   libretv:
-    image: bestzwei/libretv:latest
+    # 默认拉取 GitHub Actions 自动构建的 GHCR 镜像；请将下方仓库路径替换为你的 GitHub 用户名/仓库名
+    # 若需本地直接构建，执行：docker compose up -d --build
+    image: ${LIBRETV_IMAGE:-ghcr.io/librespark/libretv:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: libretv
-    ports:
-      - "8899:8080" # 将内部 8080 端口映射到主机的 8899 端口
-    environment:
-      - PASSWORD=${PASSWORD:-your_password} # 可将 your_password 修改为你想要的密码，默认为 your_password
-#    volumes:
-#      - libretv_data:/app # 不要修改
     restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      # SQLite 替代 Cloudflare D1 作为持久化主数据库（位于挂载卷 /app/data）
+      - SQLITE_DB_PATH=/app/data/libretv.db
+      # Redis 替代 Cloudflare Workers KV 作为 KV 缓存层（兼承接自托管代理缓存）
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-libretv:}
+      # 可选：预设初始管理员账号密码（留空则首次访问网页可视化创建）
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      # 日志与缓存策略
+      - WATCH_HISTORY_RETENTION_DAYS=${WATCH_HISTORY_RETENTION_DAYS:-30}
+      - SEARCH_LOG_RETENTION_DAYS=${SEARCH_LOG_RETENTION_DAYS:-7}
+      - CACHE_TTL=${CACHE_TTL:-86400}
+      - VOD_CACHE_TTL=${VOD_CACHE_TTL:-300}
+      # 代理与安全选项
+      - REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-8000}
+      - MAX_RETRIES=${MAX_RETRIES:-2}
+      - CORS_ORIGIN=${CORS_ORIGIN:-}
+      - BLOCKED_HOSTS=${BLOCKED_HOSTS:-}
+      - BLOCKED_IP_PREFIXES=${BLOCKED_IP_PREFIXES:-}
+      - DEBUG=${DEBUG:-false}
+    volumes:
+      - libretv_data:/app/data
+      # 若希望直接映射宿主机目录（请先确保目录权限允许 uid 1000 读写，如 chown -R 1000:1000 ./data）：
+      # - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - libretv_net
 
-#volumes:
-#  libretv_data:
-#    driver: local
-#    driver_opts:
-#      type: none
-#      o: bind
-#      device: ${PWD:-.}/data # 可将 ${PWD:-.} 修改为你想要的路径，默认为当前目录下的 data 文件夹
+  redis:
+    image: redis:7-alpine
+    container_name: libretv-redis
+    restart: unless-stopped
+    # 开启 AOF 持久化与 128MB 内存上限（LRU 自动淘汰冷缓存），仅在容器内网通信不暴露宿主机端口
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    networks:
+      - libretv_net
+
+volumes:
+  libretv_data:
+    driver: local
+  redis_data:
+    driver: local
+
+networks:
+  libretv_net:
+    driver: bridge

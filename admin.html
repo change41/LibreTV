@@ -181,8 +181,8 @@
                 <div id="overviewStorageEngine" class="font-semibold text-slate-100">Cloudflare D1 (SQLite)</div>
               </div>
               <div>
-                <div class="text-xs text-slate-400 mb-1">Workers KV 缓存层</div>
-                <div id="overviewKvStatus" class="font-semibold text-slate-200">可选加速（未绑定时直连 D1）</div>
+                <div class="text-xs text-slate-400 mb-1">KV 缓存层（Workers KV / Redis）</div>
+                <div id="overviewKvStatus" class="font-semibold text-slate-200">可选加速（未配置时直连主库）</div>
               </div>
               <div>
                 <div class="text-xs text-slate-400 mb-1">当前记录保留周期</div>
@@ -1016,6 +1016,6 @@
   <!-- Toast -->
   <div id="adminToast" class="admin-toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="js/admin.js?v=20261217b"></script>
+  <script src="js/admin.js?v=20261217e"></script>
 </body>
 </html>
