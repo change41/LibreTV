@@ -281,6 +281,33 @@ async function validateProxyAuth(req) {
   return { ok: false, user: null };
 }
 
+// 本地 Node 代理层豆瓣 API 1 天内存缓存（手动刷新时跳过读取并更新缓存）
+const DOUBAN_PROXY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const DOUBAN_PROXY_CACHE_MAX = 100;
+const doubanProxyCache = new Map();
+
+function readDoubanProxyCache(targetUrl) {
+  const entry = doubanProxyCache.get(targetUrl);
+  if (!entry) return null;
+  if (Date.now() - entry.ts >= DOUBAN_PROXY_CACHE_TTL_MS) {
+    doubanProxyCache.delete(targetUrl);
+    return null;
+  }
+  return entry;
+}
+
+function writeDoubanProxyCache(targetUrl, body, contentType) {
+  if (doubanProxyCache.size >= DOUBAN_PROXY_CACHE_MAX) {
+    const oldestKey = doubanProxyCache.keys().next().value;
+    if (oldestKey) doubanProxyCache.delete(oldestKey);
+  }
+  doubanProxyCache.set(targetUrl, {
+    ts: Date.now(),
+    body,
+    contentType: contentType || 'application/json; charset=utf-8',
+  });
+}
+
 app.get('/proxy/:encodedUrl', async (req, res) => {
   let targetUrl;
   try {
@@ -308,11 +335,26 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
     const parsedTarget = new URL(targetUrl);
     const isDouban = /(?:^|\.)douban(?:io)?\.com$/i.test(parsedTarget.hostname);
     const softErrorMode = req.headers['x-libretv-soft-error'] === '1' || req.query._soft === '1';
+    const noCacheMode = req.headers['x-libretv-no-cache'] === '1' || req.query._nocache === '1';
     const isVodApi =
       /\/api\.php\/provide\/vod/i.test(targetUrl) || /[?&]ac=(?:list|videolist|detail)/i.test(targetUrl);
     const isImage =
       /(?:^|\.)doubanio\.com$/i.test(parsedTarget.hostname) ||
       /\.(?:jpg|jpeg|png|gif|webp|bmp|tiff|svg|avif|heic|ico)(?:\?|$)/i.test(targetUrl);
+
+    // 豆瓣数据接口默认缓存 1 天，手动刷新除外
+    if (isDouban && !isImage && !noCacheMode) {
+      const cached = readDoubanProxyCache(targetUrl);
+      if (cached) {
+        res.status(200);
+        res.setHeader('Content-Type', cached.contentType);
+        res.setHeader('Accept-Ranges', 'none');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('X-Proxy-Cache', 'HIT');
+        return res.send(cached.body);
+      }
+    }
+
     const upstreamReferer = isDouban ? 'https://movie.douban.com/' : `${parsedTarget.origin}/`;
     const upstreamAccept = isImage
       ? 'image/avif,image/webp,image/apng,image/jpeg,image/*,*/*;q=0.8'
@@ -423,6 +465,13 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       if (outStatus === 200) {
         res.setHeader('Cache-Control', 'public, max-age=86400');
       }
+    }
+
+    if (isDouban && !isImage && outStatus === 200) {
+      const bodyText = await response.text();
+      writeDoubanProxyCache(targetUrl, bodyText, response.headers.get('content-type') || 'application/json; charset=utf-8');
+      res.setHeader('X-Proxy-Cache', noCacheMode ? 'BYPASS' : 'MISS');
+      return res.send(bodyText);
     }
 
     if (response.body) {

@@ -53,6 +53,84 @@ let doubanCurrentTag = '热门';
 let doubanPageStart = 0;
 const doubanPageSize = 16; // 一次显示的项目数量
 
+// 豆瓣数据默认缓存 1 天（24 小时），仅在用户手动点击刷新时绕过缓存
+const DOUBAN_CACHE_KEY = 'libretv_douban_cache_v1';
+const DOUBAN_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const DOUBAN_CACHE_MAX_ENTRIES = 48;
+let doubanRequestSeq = 0;
+
+function isValidDoubanPayload(data) {
+    if (!data || typeof data !== 'object') return false;
+    if (Array.isArray(data.subjects) && data.subjects.length > 0) return true;
+    if (Array.isArray(data.tags) && data.tags.length > 0) return true;
+    return false;
+}
+
+function loadDoubanCacheStore() {
+    try {
+        const raw = localStorage.getItem(DOUBAN_CACHE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
+function saveDoubanCacheStore(store) {
+    try {
+        localStorage.setItem(DOUBAN_CACHE_KEY, JSON.stringify(store));
+        return true;
+    } catch {
+        // 空间不足时清理最旧的一半记录后重试一次
+        try {
+            const entries = Object.entries(store).sort((a, b) => (a[1]?.ts || 0) - (b[1]?.ts || 0));
+            const trimmed = Object.fromEntries(entries.slice(Math.ceil(entries.length / 2)));
+            localStorage.setItem(DOUBAN_CACHE_KEY, JSON.stringify(trimmed));
+            return true;
+        } catch {
+            return false;
+        }
+    }
+}
+
+function readDoubanCache(url) {
+    if (!url) return null;
+    const store = loadDoubanCacheStore();
+    const entry = store[url];
+    if (!entry || typeof entry.ts !== 'number') return null;
+    if (Date.now() - entry.ts >= DOUBAN_CACHE_TTL_MS) return null;
+    if (!isValidDoubanPayload(entry.data)) return null;
+    return entry.data;
+}
+
+function writeDoubanCache(url, data) {
+    if (!url || !isValidDoubanPayload(data)) return;
+    const now = Date.now();
+    const store = loadDoubanCacheStore();
+    // 顺带清理过期项
+    for (const key of Object.keys(store)) {
+        const item = store[key];
+        if (!item || typeof item.ts !== 'number' || now - item.ts >= DOUBAN_CACHE_TTL_MS) {
+            delete store[key];
+        }
+    }
+    store[url] = { ts: now, data };
+    const keys = Object.keys(store);
+    if (keys.length > DOUBAN_CACHE_MAX_ENTRIES) {
+        keys
+            .sort((a, b) => (store[a]?.ts || 0) - (store[b]?.ts || 0))
+            .slice(0, keys.length - DOUBAN_CACHE_MAX_ENTRIES)
+            .forEach(k => delete store[k]);
+    }
+    saveDoubanCacheStore(store);
+}
+
+function appendNoCacheQuery(urlStr) {
+    const sep = urlStr.includes('?') ? '&' : '?';
+    return `${urlStr}${sep}_nocache=1`;
+}
+
 function isDoubanFeatureEnabled() {
     if (window.LibreAuth && window.LibreAuth.isAuthenticated()) {
         return window.LibreAuth.getSetting('doubanEnabled', true);
@@ -229,11 +307,12 @@ function renderDoubanMovieTvSwitch() {
             
             doubanMovieTvCurrentSwitch = 'movie';
             doubanCurrentTag = '热门';
+            doubanPageStart = 0;
 
             // 重新加载豆瓣内容
             renderDoubanTags(movieTags);
 
-            // 换一批按钮事件监听
+            // 换一批与刷新按钮事件监听
             setupDoubanRefreshBtn();
             
             // 初始加载热门内容
@@ -255,11 +334,12 @@ function renderDoubanMovieTvSwitch() {
             
             doubanMovieTvCurrentSwitch = 'tv';
             doubanCurrentTag = '热门';
+            doubanPageStart = 0;
 
             // 重新加载豆瓣内容
             renderDoubanTags(tvTags);
 
-            // 换一批按钮事件监听
+            // 换一批与刷新按钮事件监听
             setupDoubanRefreshBtn();
             
             // 初始加载热门内容
@@ -325,40 +405,60 @@ function renderDoubanTags(tags) {
     });
 }
 
-// 设置换一批按钮事件
+// 设置换一批与手动强制刷新按钮事件
 function setupDoubanRefreshBtn() {
-    // 修复ID，使用正确的ID douban-refresh 而不是 douban-refresh-btn
-    const btn = document.getElementById('douban-refresh');
-    if (!btn) return;
-    
-    btn.onclick = function() {
-        doubanPageStart += doubanPageSize;
-        if (doubanPageStart > 9 * doubanPageSize) {
-            doubanPageStart = 0;
-        }
-        
-        renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
-    };
+    const nextBtn = document.getElementById('douban-refresh');
+    if (nextBtn) {
+        nextBtn.onclick = function() {
+            doubanPageStart += doubanPageSize;
+            if (doubanPageStart > 9 * doubanPageSize) {
+                doubanPageStart = 0;
+            }
+            renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+        };
+    }
+
+    const forceRefreshBtn = document.getElementById('douban-force-refresh');
+    if (forceRefreshBtn) {
+        forceRefreshBtn.onclick = function() {
+            if (forceRefreshBtn.disabled) return;
+            const icon = forceRefreshBtn.querySelector('svg');
+            forceRefreshBtn.disabled = true;
+            forceRefreshBtn.classList.add('opacity-60', 'cursor-not-allowed');
+            if (icon) icon.classList.add('animate-spin');
+
+            renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart, { forceRefresh: true })
+                .finally(() => {
+                    forceRefreshBtn.disabled = false;
+                    forceRefreshBtn.classList.remove('opacity-60', 'cursor-not-allowed');
+                    if (icon) icon.classList.remove('animate-spin');
+                });
+        };
+    }
 }
 
-function fetchDoubanTags() {
-    const movieTagsTarget = `https://movie.douban.com/j/search_tags?type=movie`
-    fetchDoubanData(movieTagsTarget)
+function fetchDoubanTags(options = {}) {
+    const movieTagsTarget = `https://movie.douban.com/j/search_tags?type=movie`;
+    fetchDoubanData(movieTagsTarget, options)
         .then(data => {
-            movieTags = data.tags;
-            if (doubanMovieTvCurrentSwitch === 'movie') {
-                renderDoubanTags(movieTags);
+            if (Array.isArray(data?.tags) && data.tags.length > 0) {
+                movieTags = data.tags;
+                if (doubanMovieTvCurrentSwitch === 'movie') {
+                    renderDoubanTags(movieTags);
+                }
             }
         })
         .catch(error => {
             console.error("获取豆瓣热门电影标签失败：", error);
         });
-    const tvTagsTarget = `https://movie.douban.com/j/search_tags?type=tv`
-    fetchDoubanData(tvTagsTarget)
+    const tvTagsTarget = `https://movie.douban.com/j/search_tags?type=tv`;
+    fetchDoubanData(tvTagsTarget, options)
        .then(data => {
-            tvTags = data.tags;
-            if (doubanMovieTvCurrentSwitch === 'tv') {
-                renderDoubanTags(tvTags);
+            if (Array.isArray(data?.tags) && data.tags.length > 0) {
+                tvTags = data.tags;
+                if (doubanMovieTvCurrentSwitch === 'tv') {
+                    renderDoubanTags(tvTags);
+                }
             }
         })
        .catch(error => {
@@ -366,31 +466,49 @@ function fetchDoubanTags() {
         });
 }
 
-// 渲染热门推荐内容
-function renderRecommend(tag, pageLimit, pageStart) {
+// 渲染热门推荐内容（默认命中 1 天缓存，手动刷新时 forceRefresh=true 强制拉取最新数据）
+function renderRecommend(tag, pageLimit, pageStart, options = {}) {
     const container = document.getElementById("douban-results");
-    if (!container) return;
+    if (!container) return Promise.resolve();
+
+    const forceRefresh = Boolean(options && options.forceRefresh);
+    const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`;
+    const reqSeq = ++doubanRequestSeq;
+
+    // 默认优先命中 1 天本地缓存，无闪烁直接渲染
+    if (!forceRefresh) {
+        const cachedData = readDoubanCache(target);
+        if (cachedData) {
+            renderDoubanCards(cachedData, container);
+            return Promise.resolve(cachedData);
+        }
+    }
 
     const loadingOverlayHTML = `
-        <div class="absolute inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-10">
+        <div class="douban-loading-overlay absolute inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-10">
             <div class="flex items-center justify-center">
                 <div class="w-6 h-6 border-2 border-pink-500 border-t-transparent rounded-full animate-spin inline-block"></div>
-                <span class="text-pink-500 ml-4">加载中...</span>
+                <span class="text-pink-500 ml-4">${forceRefresh ? '正在刷新...' : '加载中...'}</span>
             </div>
         </div>
     `;
 
     container.classList.add("relative");
+    container.querySelectorAll('.douban-loading-overlay').forEach(el => el.remove());
     container.insertAdjacentHTML('beforeend', loadingOverlayHTML);
     
-    const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${tag}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`;
-    
     // 使用通用请求函数
-    fetchDoubanData(target)
+    return fetchDoubanData(target, { forceRefresh })
         .then(data => {
+            if (reqSeq !== doubanRequestSeq) return data;
             renderDoubanCards(data, container);
+            if (forceRefresh && typeof showToast === 'function') {
+                showToast('已刷新豆瓣最新数据', 'success');
+            }
+            return data;
         })
         .catch(error => {
+            if (reqSeq !== doubanRequestSeq) return;
             console.error("获取豆瓣数据失败：", error);
             container.innerHTML = `
                 <div class="col-span-full text-center py-8">
@@ -401,26 +519,44 @@ function renderRecommend(tag, pageLimit, pageStart) {
         });
 }
 
-async function fetchDoubanData(url) {
+async function fetchDoubanData(url, options = {}) {
+    const forceRefresh = Boolean(options && options.forceRefresh);
+
+    // 默认优先使用 1 天本地缓存，手动刷新除外
+    if (!forceRefresh) {
+        const cached = readDoubanCache(url);
+        if (cached) {
+            return cached;
+        }
+    }
+
     // 添加超时控制
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000); // 10秒超时
     
     // 设置请求选项，包括信号和头部
+    const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+        'Referer': 'https://movie.douban.com/',
+        'Accept': 'application/json, text/plain, */*',
+    };
+    if (forceRefresh) {
+        headers['X-LibreTV-No-Cache'] = '1';
+    }
     const fetchOptions = {
         signal: controller.signal,
-        headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-            'Referer': 'https://movie.douban.com/',
-            'Accept': 'application/json, text/plain, */*',
-        }
+        headers,
+        cache: forceRefresh ? 'no-store' : 'default',
     };
 
     try {
         // 添加鉴权参数到代理URL
-        const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
+        let proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
             await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url)) :
             PROXY_URL + encodeURIComponent(url);
+        if (forceRefresh) {
+            proxiedUrl = appendNoCacheQuery(proxiedUrl);
+        }
             
         const response = await fetch(proxiedUrl, fetchOptions);
         clearTimeout(timeoutId);
@@ -434,15 +570,20 @@ async function fetchDoubanData(url) {
             throw new Error(`HTTP error! Status: ${response.status}`);
         }
         
-        return await response.json();
+        const data = await response.json();
+        writeDoubanCache(url, data);
+        return data;
     } catch (err) {
+        clearTimeout(timeoutId);
         console.error("豆瓣 API 请求失败（直接代理）：", err);
         
         // 失败后尝试备用方法：作为备选
         const fallbackUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`;
         
         try {
-            const fallbackResponse = await fetch(fallbackUrl);
+            const fallbackResponse = await fetch(fallbackUrl, {
+                cache: forceRefresh ? 'no-store' : 'default',
+            });
             
             if (!fallbackResponse.ok) {
                 throw new Error(`备用API请求失败! 状态: ${fallbackResponse.status}`);
@@ -452,7 +593,9 @@ async function fetchDoubanData(url) {
             
             // 解析原始内容
             if (data && data.contents) {
-                return JSON.parse(data.contents);
+                const parsed = JSON.parse(data.contents);
+                writeDoubanCache(url, parsed);
+                return parsed;
             } else {
                 throw new Error("无法获取有效数据");
             }

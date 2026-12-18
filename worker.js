@@ -116,8 +116,8 @@ export default {
           engine: 'Cloudflare D1 (Workers)',
           kvCacheEnabled: hasKv,
           description: hasKv
-            ? '当前运行于 Cloudflare Workers + D1 SQLite（支持 Cron 每5分钟定时测速）+ Workers KV 边缘缓存'
-            : '当前运行于 Cloudflare Workers + D1 SQLite（支持 Cron 每5分钟定时测速）',
+            ? '当前运行于 Cloudflare Workers + D1 SQLite（代理走免费 Edge Cache，KV 仅用于低频配置缓存）'
+            : '当前运行于 Cloudflare Workers + D1 SQLite（代理走免费 Edge Cache，支持 Cron 定时测速）',
         },
       });
 

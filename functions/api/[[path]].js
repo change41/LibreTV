@@ -41,8 +41,8 @@ export async function onRequest(context) {
       engine: 'Cloudflare D1 (SQLite)',
       kvCacheEnabled: Boolean(env.LIBRETV_PROXY_KV),
       description: env.LIBRETV_PROXY_KV
-        ? 'Cloudflare D1 SQLite 主存储 + Workers KV 配置/代理缓存加速'
-        : 'Cloudflare D1 SQLite 主存储（可在 Cloudflare 控制台绑定 LIBRETV_PROXY_KV 开启缓存）',
+        ? 'Cloudflare D1 SQLite 主存储（代理走免费 Edge Cache，KV 仅用于低频配置缓存）'
+        : 'Cloudflare D1 SQLite 主存储（代理走免费 Edge Cache，不消耗 KV 额度）',
     },
   });
 

@@ -10,8 +10,10 @@
     <link rel="icon" href="image/logo.png">
     <link rel="apple-touch-icon" href="image/logo-black.png">
     <link rel="manifest" href="manifest.json">
+    <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 
-    <link rel="stylesheet" href="css/tailwind.css?v=20261216">
+    <link rel="stylesheet" href="css/tailwind.css?v=20261217d">
     <link rel="stylesheet" href="css/styles.css?v=20261216">
     <link rel="stylesheet" href="css/player.css?v=20261216">
     
@@ -196,14 +198,30 @@
         </div>
     </div>
 
-    <!-- 引入纯 JS sha256（HTTP 下依然可用） -->
-    <script src="libs/sha256.min.js"></script>
+    <!-- 引入第三方库（优先 jsDelivr CDN 加载，失败时自动同步回退本地文件） -->
+    <script src="https://cdn.jsdelivr.net/npm/js-sha256@1.1.0/build/sha256.min.js" crossorigin="anonymous"></script>
+    <script>
+        if (typeof window.sha256 !== 'function') {
+            document.write('<script src="libs/sha256.min.js"><\/script>');
+        }
+    </script>
     <script>
         window._jsSha256 = window.sha256;
     </script>
-    
-    <script src="libs/hls.min.js" crossorigin="anonymous"></script>
-    <script src="libs/artplayer.min.js" crossorigin="anonymous"></script>
+
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js" crossorigin="anonymous"></script>
+    <script>
+        if (typeof window.Hls === 'undefined') {
+            document.write('<script src="libs/hls.min.js" crossorigin="anonymous"><\/script>');
+        }
+    </script>
+
+    <script src="https://cdn.jsdelivr.net/npm/artplayer@5.4.0/dist/artplayer.js" crossorigin="anonymous"></script>
+    <script>
+        if (typeof window.Artplayer === 'undefined') {
+            document.write('<script src="libs/artplayer.min.js" crossorigin="anonymous"><\/script>');
+        }
+    </script>
 
     <script src="js/config.js?v=20261216"></script>
     <script src="js/proxy-auth.js?v=20261216"></script>
