@@ -772,12 +772,12 @@
         const valState = typeof overrides[key] === 'boolean' ? (overrides[key] ? 'on' : 'off') : 'inherit';
         const delState = typeof delegatedMap[key] === 'boolean' ? (delegatedMap[key] ? 'allow' : 'lock') : 'inherit';
         return `
-          <div class="py-3 grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-            <div class="md:col-span-5">
+          <div class="user-switch-row">
+            <div class="user-switch-meta">
               <div class="text-sm font-medium text-slate-200">${escapeHtml(meta.label)}</div>
               <div class="text-xs text-dim">${escapeHtml(meta.description)}</div>
             </div>
-            <div class="md:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="user-switch-controls">
               <select class="field-select text-xs" data-user-override-val="${escapeHtml(key)}" aria-label="${escapeHtml(meta.label)} 开关默认值">
                 <option value="inherit" ${valState === 'inherit' ? 'selected' : ''}>状态：继承权限组</option>
                 <option value="on" ${valState === 'on' ? 'selected' : ''}>状态：默认开启</option>

@@ -51,6 +51,9 @@ function ensureFrontendAssets() {
           path.join(__dirname, 'index.html'),
           path.join(__dirname, 'admin.html'),
           path.join(__dirname, 'player.html'),
+          path.join(__dirname, 'js', 'admin.js'),
+          path.join(__dirname, 'js', 'auth-client.js'),
+          path.join(__dirname, 'js', 'douban.js'),
         ];
         if (watchFiles.some((f) => fs.existsSync(f) && fs.statSync(f).mtimeMs > outMtime)) {
           needBuildCss = true;
